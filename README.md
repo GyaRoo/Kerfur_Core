@@ -1,2 +1,117 @@
-# Kerfur_Core
-New Persona Core unit for Kerfur
+# kerfur-core
+
+Kerfur's mind as a standalone service. It holds her affect (PAD), her memory
+store, context assembly and consciousness. It has no ROS dependency: the robot
+is a peripheral that connects to it, and so is a browser.
+
+This is phase A of the restructure described in
+`docs/architecture/kerfur-core-charter.md`. It is a port of three ROS nodes
+from `kerfur_ws`, with behaviour kept the same:
+
+| From `kerfur_ws` | Here |
+|---|---|
+| `kerfur_behavior/emotion_engine.py` | `kerfur_core/affect.py` |
+| `kerfur_memory/context_server.py` | `kerfur_core/context.py`, `kerfur_core/store.py` |
+| `kerfur_cognition/consciousness.py` | `kerfur_core/consciousness.py`, `kerfur_core/gateway.py` |
+
+Nothing in `kerfur_ws` needs to change to run this. Until a bridge node is
+added there, the core and the robot simply do not know about each other.
+
+## What is different from the ROS nodes
+
+- Context assembly is a function call, not a service, so the cross-thread
+  service plumbing in the old consciousness node is gone.
+- There is no stale-PAD case. Affect lives in the same process as the prompt.
+- Consciousness's own PAD nudge is clamped per axis (`max_llm_nudge`, 0.5).
+  Before, the prompt asked for small values and nothing enforced it.
+- Non-finite numbers in a nudge are treated as zero.
+- A failed wake tells the sender why (`quiet`) instead of only logging.
+- Typed text is echoed to the other peripherals (`heard`), so every text view
+  shows one conversation.
+- SQLite runs with `synchronous=FULL`.
+
+## Install
+
+Python 3.11 or newer.
+
+```
+python3 -m venv .venv
+.venv/bin/pip install -e ".[dev]"
+.venv/bin/pytest
+```
+
+## Set up her home
+
+Everything persistent lives under `~/.kerfur` (override with `KERFUR_HOME`):
+
+```
+~/.kerfur/
+  core.toml        optional settings; see core.example.toml
+  secrets.env      LITELLM_MASTER_KEY=...
+  memory.db        created on first start; an existing one opens as is
+  persona/
+    identity.md
+    voice.md
+```
+
+Copy the persona files from the workspace:
+
+```
+mkdir -p ~/.kerfur/persona
+cp kerfur_ws/src/kerfur_bringup/config/identity.md ~/.kerfur/persona/
+cp kerfur_ws/src/kerfur_bringup/config/voice.md ~/.kerfur/persona/
+```
+
+Point `llm_url` in `core.toml` at the LiteLLM proxy. The default is
+`http://127.0.0.1:8400/v1/chat/completions`, which is right once the proxy
+runs on the same box.
+
+## Run
+
+```
+.venv/bin/kerfur-core
+```
+
+- `http://<host>:8500/` is the talk page.
+- `http://<host>:8500/status` is the state of everything, as JSON.
+- `ws://<host>:8500/ws` is the peripheral socket.
+
+`systemd/kerfur-core.service` is an example unit.
+
+## Peripheral protocol (v0)
+
+JSON over `/ws`. A superset of what the Kerferface hub carries.
+
+Up, peripheral to core:
+
+| Message | Meaning |
+|---|---|
+| `{"type":"hello","id","kind","capabilities":[],"wants":["state"]}` | Optional. Names the peripheral and asks for the state stream. |
+| `{"type":"address","text"}` | Words directed at her. Wakes consciousness. |
+| `{"type":"wake","trigger_type","content","source"}` | Any other trigger. |
+| `{"type":"nudge","d_pleasure","d_arousal","d_dominance","mode_change","reason"}` | A PAD delta from a body reflex. |
+
+Down, core to peripheral:
+
+| Message | Sent to | Meaning |
+|---|---|---|
+| `{"type":"say","text","kind","pleasure","arousal","dominance"}` | Everyone | Her reply. PAD is her state when she spoke. |
+| `{"type":"heard","text","source"}` | Everyone but the sender | What someone typed. |
+| `{"type":"quiet","reason"}` | The sender | She was woken but could not answer. |
+| `{"type":"state","pleasure","arousal","dominance","mode","ts"}` | Peripherals that asked | At `tick_rate_hz`. |
+
+Unknown types are ignored both ways.
+
+These map one to one onto the ROS side for a later bridge node:
+`/kerfur/pad_nudge` → `nudge`, `/kerfur/wake` → `wake`,
+`state` → `/kerfur/pad_state`, `say` → `/kerfur/utterance`.
+
+## Not in this version
+
+- Conversation history: each wake is single-shot, as it was in ROS.
+- Automatic memory writes: tier-1 rows are still inserted by hand.
+- Mood (the slow layer), the appraisal table and LLM interpretation.
+- PAD persistence across restarts: she starts neutral.
+- The face and blabber score: `say` carries text only, so a browser gets chat
+  but not her face. That is phase B.
+- Authentication: the socket trusts the network it is on.

@@ -1,0 +1,90 @@
+"""Memory store: SQLite. Same schema the ROS context_server created, so an
+existing ~/.kerfur/memory.db opens as is.
+
+Tiers: 1 is always in the prompt (core). 2 is archival, retrieved on demand
+(not built yet). Rows are still inserted by hand; there is no automatic
+write path in this version.
+
+Fails soft: an unopenable store leaves `ok` False and reads return nothing.
+"""
+
+from __future__ import annotations
+
+import logging
+import sqlite3
+from pathlib import Path
+
+log = logging.getLogger("kerfur.store")
+
+TIER_CORE = 1
+TIER_ARCHIVAL = 2
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS memory (
+  id          INTEGER PRIMARY KEY,
+  ts          INTEGER NOT NULL,
+  kind        TEXT    NOT NULL,
+  subject     TEXT,
+  text        TEXT    NOT NULL,
+  salience    REAL    NOT NULL,
+  tier        INTEGER NOT NULL,
+  last_seen   INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_memory_tier_sal ON memory(tier, salience DESC);
+"""
+
+
+class MemoryStore:
+    def __init__(self, path: Path):
+        self.path = Path(path)
+        self.db: sqlite3.Connection | None = None
+        self.error = ""
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            db = sqlite3.connect(str(self.path), check_same_thread=False)
+            db.execute("PRAGMA journal_mode=WAL")
+            # FULL: this file is the only copy of her memory between backups.
+            db.execute("PRAGMA synchronous=FULL")
+            db.executescript(SCHEMA)
+            db.commit()
+            self.db = db
+            log.info("memory store open: %s", self.path)
+        except (sqlite3.Error, OSError) as e:
+            self.error = str(e)
+            log.error("memory store unavailable: %s", e)
+
+    @property
+    def ok(self) -> bool:
+        return self.db is not None
+
+    def core_rows(self) -> list[str] | None:
+        """Tier-1 texts, highest salience first. None if the read failed."""
+        if self.db is None:
+            return None
+        try:
+            rows = self.db.execute(
+                "SELECT text FROM memory WHERE tier = ? "
+                "ORDER BY salience DESC, last_seen DESC",
+                (TIER_CORE,),
+            ).fetchall()
+        except sqlite3.Error as e:
+            log.error("core read failed: %s", e)
+            return None
+        return [r[0] for r in rows]
+
+    def counts(self) -> dict:
+        if self.db is None:
+            return {"total": 0, "core": 0}
+        try:
+            total = self.db.execute("SELECT COUNT(*) FROM memory").fetchone()[0]
+            core = self.db.execute(
+                "SELECT COUNT(*) FROM memory WHERE tier = ?", (TIER_CORE,)
+            ).fetchone()[0]
+        except sqlite3.Error:
+            return {"total": 0, "core": 0}
+        return {"total": total, "core": core}
+
+    def close(self) -> None:
+        if self.db is not None:
+            self.db.close()
+            self.db = None

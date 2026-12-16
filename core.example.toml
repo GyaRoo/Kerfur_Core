@@ -1,0 +1,32 @@
+# Copy to ~/.kerfur/core.toml. Every key is optional; these are the defaults
+# except where noted. Section names are only for reading; keys are global.
+
+[server]
+host = "0.0.0.0"
+port = 8500
+
+[llm]
+# LiteLLM proxy. On the core box itself this is localhost.
+llm_url = "http://127.0.0.1:8400/v1/chat/completions"
+llm_model = "kerfur-consciousness"
+llm_timeout_sec = 30.0
+llm_max_tokens = 300
+
+[affect]
+tick_rate_hz = 10.0
+decay_tau_sec = 25.0        # same value kerfur_params.yaml used
+initial_mode = "default"
+max_llm_nudge = 0.5         # clamp on consciousness's own PAD nudge, per axis
+
+[context]
+core_max_tokens = 500
+core_reload_sec = 30.0
+log_full_prompt = false     # true prints every prompt to the log
+
+[input]
+max_address_chars = 500
+
+# [paths]                   # default to locations under ~/.kerfur
+# persona_dir = "~/.kerfur/persona"
+# memory_db_path = "~/.kerfur/memory.db"
+# secrets_file = "~/.kerfur/secrets.env"

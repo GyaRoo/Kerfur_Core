@@ -1,0 +1,1943 @@
+From 976059f96ffc222c0e2715be76e7da23f2e01f38 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 16 Dec 2026 17:51:14 -0500
+Subject: [PATCH] Add kerfur-core: mind service, phase A
+
+Standalone port of emotion_engine, context_server and consciousness from
+kerfur_ws into one ROS-free process: PAD affect with decay and saturating
+nudges, SQLite core memory, prompt assembly, LiteLLM gateway, a WebSocket
+peripheral endpoint, /status and a talk page.
+
+Behaviour matches the ROS nodes except: consciousness nudges are clamped,
+non-finite nudges are dropped, failed wakes are reported to the sender,
+typed text is echoed to other peripherals.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Phyk6eKtmwedUjaJE6Bixf
+---
+ .gitignore                   |   6 +
+ README.md                    | 117 +++++++++++++
+ core.example.toml            |  32 ++++
+ kerfur_core/__init__.py      |   3 +
+ kerfur_core/affect.py        |  61 +++++++
+ kerfur_core/config.py        | 107 ++++++++++++
+ kerfur_core/consciousness.py | 112 +++++++++++++
+ kerfur_core/context.py       | 208 +++++++++++++++++++++++
+ kerfur_core/gateway.py       | 129 ++++++++++++++
+ kerfur_core/server.py        | 314 +++++++++++++++++++++++++++++++++++
+ kerfur_core/static/talk.html |  59 +++++++
+ kerfur_core/store.py         |  90 ++++++++++
+ pyproject.toml               |  31 ++++
+ systemd/kerfur-core.service  |  17 ++
+ tests/conftest.py            |  82 +++++++++
+ tests/test_affect.py         |  76 +++++++++
+ tests/test_context.py        |  86 ++++++++++
+ tests/test_gateway_config.py |  72 ++++++++
+ tests/test_server.py         | 167 +++++++++++++++++++
+ 19 files changed, 1769 insertions(+)
+ create mode 100644 .gitignore
+ create mode 100644 README.md
+ create mode 100644 core.example.toml
+ create mode 100644 kerfur_core/__init__.py
+ create mode 100644 kerfur_core/affect.py
+ create mode 100644 kerfur_core/config.py
+ create mode 100644 kerfur_core/consciousness.py
+ create mode 100644 kerfur_core/context.py
+ create mode 100644 kerfur_core/gateway.py
+ create mode 100644 kerfur_core/server.py
+ create mode 100644 kerfur_core/static/talk.html
+ create mode 100644 kerfur_core/store.py
+ create mode 100644 pyproject.toml
+ create mode 100644 systemd/kerfur-core.service
+ create mode 100644 tests/conftest.py
+ create mode 100644 tests/test_affect.py
+ create mode 100644 tests/test_context.py
+ create mode 100644 tests/test_gateway_config.py
+ create mode 100644 tests/test_server.py
+
+diff --git a/.gitignore b/.gitignore
+new file mode 100644
+index 0000000..0130c00
+--- /dev/null
++++ b/.gitignore
+@@ -0,0 +1,6 @@
++__pycache__/
++*.egg-info/
++.pytest_cache/
++.venv/
++build/
++dist/
+diff --git a/README.md b/README.md
+new file mode 100644
+index 0000000..84bd0e1
+--- /dev/null
++++ b/README.md
+@@ -0,0 +1,117 @@
++# kerfur-core
++
++Kerfur's mind as a standalone service. It holds her affect (PAD), her memory
++store, context assembly and consciousness. It has no ROS dependency: the robot
++is a peripheral that connects to it, and so is a browser.
++
++This is phase A of the restructure described in
++`docs/architecture/kerfur-core-charter.md`. It is a port of three ROS nodes
++from `kerfur_ws`, with behaviour kept the same:
++
++| From `kerfur_ws` | Here |
++|---|---|
++| `kerfur_behavior/emotion_engine.py` | `kerfur_core/affect.py` |
++| `kerfur_memory/context_server.py` | `kerfur_core/context.py`, `kerfur_core/store.py` |
++| `kerfur_cognition/consciousness.py` | `kerfur_core/consciousness.py`, `kerfur_core/gateway.py` |
++
++Nothing in `kerfur_ws` needs to change to run this. Until a bridge node is
++added there, the core and the robot simply do not know about each other.
++
++## What is different from the ROS nodes
++
++- Context assembly is a function call, not a service, so the cross-thread
++  service plumbing in the old consciousness node is gone.
++- There is no stale-PAD case. Affect lives in the same process as the prompt.
++- Consciousness's own PAD nudge is clamped per axis (`max_llm_nudge`, 0.5).
++  Before, the prompt asked for small values and nothing enforced it.
++- Non-finite numbers in a nudge are treated as zero.
++- A failed wake tells the sender why (`quiet`) instead of only logging.
++- Typed text is echoed to the other peripherals (`heard`), so every text view
++  shows one conversation.
++- SQLite runs with `synchronous=FULL`.
++
++## Install
++
++Python 3.11 or newer.
++
++```
++python3 -m venv .venv
++.venv/bin/pip install -e ".[dev]"
++.venv/bin/pytest
++```
++
++## Set up her home
++
++Everything persistent lives under `~/.kerfur` (override with `KERFUR_HOME`):
++
++```
++~/.kerfur/
++  core.toml        optional settings; see core.example.toml
++  secrets.env      LITELLM_MASTER_KEY=...
++  memory.db        created on first start; an existing one opens as is
++  persona/
++    identity.md
++    voice.md
++```
++
++Copy the persona files from the workspace:
++
++```
++mkdir -p ~/.kerfur/persona
++cp kerfur_ws/src/kerfur_bringup/config/identity.md ~/.kerfur/persona/
++cp kerfur_ws/src/kerfur_bringup/config/voice.md ~/.kerfur/persona/
++```
++
++Point `llm_url` in `core.toml` at the LiteLLM proxy. The default is
++`http://127.0.0.1:8400/v1/chat/completions`, which is right once the proxy
++runs on the same box.
++
++## Run
++
++```
++.venv/bin/kerfur-core
++```
++
++- `http://<host>:8500/` is the talk page.
++- `http://<host>:8500/status` is the state of everything, as JSON.
++- `ws://<host>:8500/ws` is the peripheral socket.
++
++`systemd/kerfur-core.service` is an example unit.
++
++## Peripheral protocol (v0)
++
++JSON over `/ws`. A superset of what the Kerferface hub carries.
++
++Up, peripheral to core:
++
++| Message | Meaning |
++|---|---|
++| `{"type":"hello","id","kind","capabilities":[],"wants":["state"]}` | Optional. Names the peripheral and asks for the state stream. |
++| `{"type":"address","text"}` | Words directed at her. Wakes consciousness. |
++| `{"type":"wake","trigger_type","content","source"}` | Any other trigger. |
++| `{"type":"nudge","d_pleasure","d_arousal","d_dominance","mode_change","reason"}` | A PAD delta from a body reflex. |
++
++Down, core to peripheral:
++
++| Message | Sent to | Meaning |
++|---|---|---|
++| `{"type":"say","text","kind","pleasure","arousal","dominance"}` | Everyone | Her reply. PAD is her state when she spoke. |
++| `{"type":"heard","text","source"}` | Everyone but the sender | What someone typed. |
++| `{"type":"quiet","reason"}` | The sender | She was woken but could not answer. |
++| `{"type":"state","pleasure","arousal","dominance","mode","ts"}` | Peripherals that asked | At `tick_rate_hz`. |
++
++Unknown types are ignored both ways.
++
++These map one to one onto the ROS side for a later bridge node:
++`/kerfur/pad_nudge` → `nudge`, `/kerfur/wake` → `wake`,
++`state` → `/kerfur/pad_state`, `say` → `/kerfur/utterance`.
++
++## Not in this version
++
++- Conversation history: each wake is single-shot, as it was in ROS.
++- Automatic memory writes: tier-1 rows are still inserted by hand.
++- Mood (the slow layer), the appraisal table and LLM interpretation.
++- PAD persistence across restarts: she starts neutral.
++- The face and blabber score: `say` carries text only, so a browser gets chat
++  but not her face. That is phase B.
++- Authentication: the socket trusts the network it is on.
+diff --git a/core.example.toml b/core.example.toml
+new file mode 100644
+index 0000000..d0255cb
+--- /dev/null
++++ b/core.example.toml
+@@ -0,0 +1,32 @@
++# Copy to ~/.kerfur/core.toml. Every key is optional; these are the defaults
++# except where noted. Section names are only for reading; keys are global.
++
++[server]
++host = "0.0.0.0"
++port = 8500
++
++[llm]
++# LiteLLM proxy. On the core box itself this is localhost.
++llm_url = "http://127.0.0.1:8400/v1/chat/completions"
++llm_model = "kerfur-consciousness"
++llm_timeout_sec = 30.0
++llm_max_tokens = 300
++
++[affect]
++tick_rate_hz = 10.0
++decay_tau_sec = 25.0        # same value kerfur_params.yaml used
++initial_mode = "default"
++max_llm_nudge = 0.5         # clamp on consciousness's own PAD nudge, per axis
++
++[context]
++core_max_tokens = 500
++core_reload_sec = 30.0
++log_full_prompt = false     # true prints every prompt to the log
++
++[input]
++max_address_chars = 500
++
++# [paths]                   # default to locations under ~/.kerfur
++# persona_dir = "~/.kerfur/persona"
++# memory_db_path = "~/.kerfur/memory.db"
++# secrets_file = "~/.kerfur/secrets.env"
+diff --git a/kerfur_core/__init__.py b/kerfur_core/__init__.py
+new file mode 100644
+index 0000000..1727011
+--- /dev/null
++++ b/kerfur_core/__init__.py
+@@ -0,0 +1,3 @@
++"""Kerfur core: her mind as a standalone service. No ROS in here."""
++
++__version__ = "0.1.0"
+diff --git a/kerfur_core/affect.py b/kerfur_core/affect.py
+new file mode 100644
+index 0000000..7c79ad1
+--- /dev/null
++++ b/kerfur_core/affect.py
+@@ -0,0 +1,61 @@
++"""Affect: canonical PAD state. Decays toward neutral, accepts nudges.
++
++Ported from kerfur_behavior/emotion_engine.py with the maths unchanged. This
++is the single owner of her affective state: peripherals send nudges and
++render what comes back, they never set it.
++
++No clock in here. The caller passes dt, so tests are deterministic.
++"""
++
++from __future__ import annotations
++
++import math
++
++
++def clamp(value: float, lo: float = -1.0, hi: float = 1.0) -> float:
++    return max(lo, min(hi, value))
++
++
++def _saturate(current: float, nudge: float) -> float:
++    """State-dependent nudge: the effect shrinks as the axis nears a rail."""
++    headroom = (1.0 - current) if nudge > 0.0 else (current + 1.0)
++    return clamp(current + nudge * headroom)
++
++
++class AffectEngine:
++    def __init__(self, decay_tau_sec: float = 25.0, mode: str = "default"):
++        if decay_tau_sec <= 0:
++            raise ValueError("decay_tau_sec must be positive")
++        self.decay_tau = decay_tau_sec
++        self.mode = mode
++        self.pleasure = 0.0
++        self.arousal = 0.0
++        self.dominance = 0.0
++        self.last_reason = ""
++
++    def nudge(self, d_pleasure: float = 0.0, d_arousal: float = 0.0,
++              d_dominance: float = 0.0, mode_change: str = "",
++              reason: str = "") -> None:
++        self.pleasure = _saturate(self.pleasure, float(d_pleasure))
++        self.arousal = _saturate(self.arousal, float(d_arousal))
++        self.dominance = _saturate(self.dominance, float(d_dominance))
++        if mode_change:
++            self.mode = mode_change
++        self.last_reason = reason
++
++    def tick(self, dt: float) -> None:
++        """First-order decay toward neutral. Correct at any tick rate."""
++        if dt <= 0.0:
++            return
++        k = math.exp(-dt / self.decay_tau)
++        self.pleasure *= k
++        self.arousal *= k
++        self.dominance *= k
++
++    def snapshot(self) -> dict:
++        return {
++            "pleasure": self.pleasure,
++            "arousal": self.arousal,
++            "dominance": self.dominance,
++            "mode": self.mode,
++        }
+diff --git a/kerfur_core/config.py b/kerfur_core/config.py
+new file mode 100644
+index 0000000..de83a89
+--- /dev/null
++++ b/kerfur_core/config.py
+@@ -0,0 +1,107 @@
++"""Configuration: one TOML file, every key optional.
++
++Everything persistent lives under KERFUR_HOME (default ~/.kerfur). Moving
++her to other hardware is copying that directory and starting the service.
++
++    ~/.kerfur/
++      core.toml          this file's settings (optional)
++      secrets.env        LITELLM_MASTER_KEY=...
++      memory.db          SQLite store
++      persona/
++        identity.md
++        voice.md
++"""
++
++from __future__ import annotations
++
++import os
++import tomllib
++from dataclasses import dataclass, fields
++from pathlib import Path
++
++
++def kerfur_home() -> Path:
++    return Path(os.environ.get("KERFUR_HOME", "~/.kerfur")).expanduser()
++
++
++@dataclass
++class Config:
++    # --- paths ---
++    home: Path
++    persona_dir: Path
++    memory_db_path: Path
++    secrets_file: Path
++
++    # --- server ---
++    host: str = "0.0.0.0"
++    port: int = 8500
++
++    # --- context ---
++    core_max_tokens: int = 500       # hard cap on the tier-1 memory slot
++    core_reload_sec: float = 30.0    # how often tier-1 rows are re-read
++    log_full_prompt: bool = False
++
++    # --- affect ---
++    tick_rate_hz: float = 10.0       # decay step and state broadcast rate
++    decay_tau_sec: float = 25.0      # seconds for a mood to fall to ~37%
++    initial_mode: str = "default"
++    max_llm_nudge: float = 0.5       # clamp on what consciousness may push per axis
++
++    # --- gateway (LiteLLM, OpenAI-compatible) ---
++    llm_url: str = "http://127.0.0.1:8400/v1/chat/completions"
++    llm_model: str = "kerfur-consciousness"
++    llm_timeout_sec: float = 30.0
++    llm_max_tokens: int = 300
++
++    # --- input limits ---
++    max_address_chars: int = 500     # cap on what a text box can push into the prompt
++
++
++_PATH_FIELDS = {"home", "persona_dir", "memory_db_path", "secrets_file"}
++
++
++def load(path: Path | None = None) -> Config:
++    """Build a Config from defaults, then overlay the TOML file if present.
++
++    The file may use flat keys or group them under any section names; the
++    section names are ignored. An unknown key raises, so a typo cannot
++    silently leave a default in place.
++    """
++    home = kerfur_home()
++    cfg = Config(
++        home=home,
++        persona_dir=home / "persona",
++        memory_db_path=home / "memory.db",
++        secrets_file=home / "secrets.env",
++    )
++    path = path or home / "core.toml"
++    if not path.exists():
++        return cfg
++
++    with open(path, "rb") as f:
++        raw = tomllib.load(f)
++
++    flat: dict = {}
++    for key, value in raw.items():
++        if isinstance(value, dict):
++            flat.update(value)
++        else:
++            flat[key] = value
++
++    known = {f.name: f for f in fields(Config)}
++    for key, value in flat.items():
++        if key not in known:
++            raise ValueError(f"{path}: unknown setting '{key}'")
++        if key in _PATH_FIELDS:
++            value = Path(str(value)).expanduser()
++        else:
++            default = getattr(cfg, key)
++            # bool is an int in Python; keep "true" from landing in a number.
++            if isinstance(default, bool) != isinstance(value, bool):
++                raise ValueError(f"{path}: '{key}' has the wrong type")
++            if isinstance(default, float) and isinstance(value, int):
++                value = float(value)
++            if not isinstance(value, type(default)):
++                raise ValueError(f"{path}: '{key}' has the wrong type")
++        setattr(cfg, key, value)
++    return cfg
+diff --git a/kerfur_core/consciousness.py b/kerfur_core/consciousness.py
+new file mode 100644
+index 0000000..6374bde
+--- /dev/null
++++ b/kerfur_core/consciousness.py
+@@ -0,0 +1,112 @@
++"""Consciousness: rare, deliberate lucidity.
++
++Ported from kerfur_cognition/consciousness.py. Wakes on a trigger, assembles
++the prompt, sends it through the gateway, and returns an utterance plus a
++mood nudge. Holds no prompt text beyond the output contract and no provider
++knowledge. Fails soft: if the gateway is unreachable she stays an animal.
++
++Context assembly and the nudge both run on the event loop; only the blocking
++HTTP call goes to a worker thread, so affect is never touched from two
++threads.
++"""
++
++from __future__ import annotations
++
++import asyncio
++import math
++import logging
++from dataclasses import dataclass
++
++from .affect import AffectEngine, clamp
++from .context import ContextAssembler
++
++log = logging.getLogger("kerfur.consciousness")
++
++# Output contract. Kept here and not in voice.md because it is plumbing, not
++# character: voice.md constrains what she says, this constrains how the reply
++# is parsed.
++FORMAT_INSTRUCTION = """Respond ONLY with a JSON object, no other text:
++{
++  "thinking": "brief private reasoning, not spoken",
++  "utterance": "what Kerfur actually says",
++  "pleasure": 0.0,
++  "arousal": 0.0,
++  "dominance": 0.0
++}
++pleasure/arousal/dominance are small nudges (deltas, roughly -0.4 to +0.4)
++describing how this moment shifts her mood."""
++
++
++@dataclass
++class Lucid:
++    utterance: str
++    thinking: str
++    # PAD at the moment she spoke, before her own nudge. Colours delivery.
++    pleasure: float
++    arousal: float
++    dominance: float
++    nudge: tuple[float, float, float]
++    degraded: bool
++
++
++def _num(value) -> float:
++    """A finite float, or 0.0. NaN in PAD would never decay back out."""
++    try:
++        x = float(value)
++    except (TypeError, ValueError):
++        return 0.0
++    return x if math.isfinite(x) else 0.0
++
++
++class Consciousness:
++    def __init__(self, context: ContextAssembler, affect: AffectEngine, gateway,
++                 max_nudge: float = 0.5):
++        self.context = context
++        self.affect = affect
++        self.gateway = gateway
++        self.max_nudge = abs(max_nudge)
++        self.last_failure = ""
++
++    async def wake(self, trigger_type: str, content: str, source: str) -> Lucid | None:
++        log.info("woken [%s] from %s: %s", trigger_type, source, content)
++
++        ctx = self.context.assemble(f"What woke you: [{trigger_type}] {content}")
++        if ctx.degraded:
++            # A degraded prompt is still a prompt; the log says why the
++            # answer might be off.
++            log.warning("context degraded (hashes=%s)", "/".join(ctx.slot_hashes))
++
++        user_text = ctx.volatile_suffix + "\n\n" + FORMAT_INSTRUCTION
++        try:
++            result = await asyncio.to_thread(
++                self.gateway.call, ctx.cacheable_prefix, user_text
++            )
++        except Exception as e:
++            self.last_failure = f"{type(e).__name__}: {e}"
++            log.warning("gateway call failed (%s); staying a creature", self.last_failure)
++            return None
++        self.last_failure = ""
++
++        before = self.affect.snapshot()
++        # The prompt asks for small deltas; nothing made the model comply
++        # until this clamp.
++        m = self.max_nudge
++        nudge = tuple(
++            clamp(_num(result.get(axis, 0.0)), -m, m)
++            for axis in ("pleasure", "arousal", "dominance")
++        )
++        self.affect.nudge(*nudge, reason="consciousness (lucid)")
++
++        utterance = str(result.get("utterance", "") or "")
++        thinking = str(result.get("thinking", "") or "")
++        log.info("[thinking: %s]", thinking)
++        log.info('Kerfur says: "%s"', utterance)
++        return Lucid(
++            utterance=utterance,
++            thinking=thinking,
++            pleasure=before["pleasure"],
++            arousal=before["arousal"],
++            dominance=before["dominance"],
++            nudge=nudge,
++            degraded=ctx.degraded,
++        )
+diff --git a/kerfur_core/context.py b/kerfur_core/context.py
+new file mode 100644
+index 0000000..1239950
+--- /dev/null
++++ b/kerfur_core/context.py
+@@ -0,0 +1,208 @@
++"""Context assembly: builds the prompt consciousness sends to the LLM.
++
++Ported from kerfur_memory/context_server.py. Single owner of prompt text.
++
++Four slots:
++  identity  - who she is (persona/identity.md, cacheable)
++  voice     - output contract (persona/voice.md, cacheable)
++  core      - tier-1 memory rows (SQLite, cacheable, reloaded on a timer)
++  snapshot  - live PAD state (volatile)
++
++The result is split at the cache boundary: cacheable_prefix changes only
++when a file or a core row changes; volatile_suffix changes every call.
++
++Fails soft: a missing file or an unreadable store sets `degraded` instead
++of raising. There is no stale-PAD case any more: affect lives in this
++process, so the snapshot is always current.
++"""
++
++from __future__ import annotations
++
++import hashlib
++import logging
++from dataclasses import dataclass
++from pathlib import Path
++
++import yaml
++
++from .affect import AffectEngine
++from .store import MemoryStore
++
++log = logging.getLogger("kerfur.context")
++
++HASH_LEN = 12
++CORE_HEADER = "What Kerfur remembers:"
++
++
++@dataclass
++class Slot:
++    name: str
++    body: str
++    hash: str
++    max_tokens: int
++    ok: bool
++
++
++@dataclass
++class Assembled:
++    cacheable_prefix: str
++    volatile_suffix: str
++    slot_hashes: list[str]
++    slot_tokens: list[int]
++    degraded: bool
++
++
++def short_hash(text: str) -> str:
++    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:HASH_LEN]
++
++
++def count_tokens(text: str) -> int:
++    """Whitespace words. A budget estimate, not a real tokenizer."""
++    return len(text.split())
++
++
++def split_frontmatter(raw: str) -> tuple[dict, str]:
++    stripped = raw.lstrip()
++    if not stripped.startswith("---"):
++        return {}, raw
++    parts = stripped.split("---", 2)
++    if len(parts) < 3:
++        return {}, raw
++    try:
++        meta = yaml.safe_load(parts[1]) or {}
++    except yaml.YAMLError as e:
++        log.warning("frontmatter unreadable, ignoring it: %s", e)
++        meta = {}
++    if not isinstance(meta, dict):
++        meta = {}
++    return meta, parts[2].strip()
++
++
++def _cap(text: str, max_tokens: int, slot_name: str) -> tuple[str, bool]:
++    words = text.split()
++    if len(words) <= max_tokens:
++        return text, False
++    log.warning("slot '%s' truncated: %d > %d tokens", slot_name, len(words), max_tokens)
++    return " ".join(words[:max_tokens]), True
++
++
++class ContextAssembler:
++    def __init__(self, persona_dir: Path, store: MemoryStore, affect: AffectEngine,
++                 core_max_tokens: int = 500, log_full_prompt: bool = False):
++        self.persona_dir = Path(persona_dir)
++        self.store = store
++        self.affect = affect
++        self.core_max_tokens = core_max_tokens
++        self.log_full_prompt = log_full_prompt
++
++        self.identity = self._load_slot("identity", default_max=250)
++        self.voice = self._load_slot("voice", default_max=150)
++        self.core = self._load_core()
++        log.info(
++            "slots loaded: identity=%s (ok=%s) voice=%s (ok=%s) core=%s (ok=%s, %d tok)",
++            self.identity.hash, self.identity.ok, self.voice.hash, self.voice.ok,
++            self.core.hash, self.core.ok, count_tokens(self.core.body),
++        )
++
++    # ------------------------------------------------------------------
++    # Slots
++    # ------------------------------------------------------------------
++
++    def _load_slot(self, name: str, default_max: int) -> Slot:
++        path = self.persona_dir / f"{name}.md"
++        try:
++            raw = path.read_text(encoding="utf-8")
++        except OSError as e:
++            log.error("slot '%s' unavailable: %s", name, e)
++            return Slot(name, "", "missing", default_max, False)
++        meta, body = split_frontmatter(raw)
++        try:
++            max_tokens = int(meta.get("max_tokens", default_max))
++        except (TypeError, ValueError):
++            max_tokens = default_max
++        return Slot(name, body, short_hash(body), max_tokens, True)
++
++    def _load_core(self) -> Slot:
++        """Tier-1 rows, highest salience first, cut at core_max_tokens by
++        whole rows. A row that does not fit is dropped, never cut mid-sentence."""
++        if not self.store.ok:
++            return Slot("core", "", "nostore", self.core_max_tokens, False)
++        rows = self.store.core_rows()
++        if rows is None:
++            return Slot("core", "", "readfail", self.core_max_tokens, False)
++
++        lines, used, dropped = [CORE_HEADER], count_tokens(CORE_HEADER), 0
++        for text in rows:
++            t = count_tokens(text)
++            if used + t > self.core_max_tokens:
++                dropped += 1
++                continue
++            lines.append(f"- {text}")
++            used += t
++        if dropped:
++            log.warning("core truncated: %d row(s) over %d tokens",
++                        dropped, self.core_max_tokens)
++        # No rows is valid, not degraded: she just remembers nothing yet.
++        body = "\n".join(lines) if len(lines) > 1 else ""
++        return Slot("core", body, short_hash(body), self.core_max_tokens, dropped == 0)
++
++    def reload_core(self) -> bool:
++        """Re-read tier-1 rows. Returns True if the slot changed."""
++        new = self._load_core()
++        changed = new.hash != self.core.hash
++        if changed:
++            log.info("core changed: %s -> %s (%d tok)",
++                     self.core.hash, new.hash, count_tokens(new.body))
++        self.core = new
++        return changed
++
++    # ------------------------------------------------------------------
++    # Assembly
++    # ------------------------------------------------------------------
++
++    def _snapshot(self) -> str:
++        s = self.affect.snapshot()
++        return (
++            "Current state:\n"
++            f"pleasure={s['pleasure']:+.2f} arousal={s['arousal']:+.2f} "
++            f"dominance={s['dominance']:+.2f} mode={s['mode']}"
++        )
++
++    def assemble(self, trigger_text: str, agent_result: str = "",
++                 pass_type: str = "render") -> Assembled:
++        identity_body, t1 = _cap(self.identity.body, self.identity.max_tokens, "identity")
++        voice_body, t2 = _cap(self.voice.body, self.voice.max_tokens, "voice")
++        truncated = t1 or t2 or not self.core.ok
++
++        prefix_parts = [identity_body, voice_body]
++        if self.core.body:
++            prefix_parts.append(self.core.body)
++        prefix = "\n\n".join(prefix_parts)
++
++        snapshot = self._snapshot()
++        suffix_parts = [snapshot]
++        if agent_result:
++            suffix_parts.append("Facts:\n" + agent_result)
++        suffix_parts.append(trigger_text)
++        suffix = "\n\n".join(suffix_parts)
++
++        out = Assembled(
++            cacheable_prefix=prefix,
++            volatile_suffix=suffix,
++            slot_hashes=[self.identity.hash, self.voice.hash, self.core.hash,
++                         short_hash(snapshot)],
++            slot_tokens=[count_tokens(identity_body), count_tokens(voice_body),
++                         count_tokens(self.core.body), count_tokens(snapshot)],
++            degraded=(not self.identity.ok or not self.voice.ok or truncated),
++        )
++        log.info("assembled [%s] hashes=%s tokens=%s degraded=%s", pass_type,
++                 "/".join(out.slot_hashes), out.slot_tokens, out.degraded)
++        if self.log_full_prompt:
++            log.info("--- PREFIX ---\n%s\n--- SUFFIX ---\n%s\n--- END ---", prefix, suffix)
++        return out
++
++    def status(self) -> dict:
++        return {
++            s.name: {"hash": s.hash, "ok": s.ok, "tokens": count_tokens(s.body)}
++            for s in (self.identity, self.voice, self.core)
++        }
+diff --git a/kerfur_core/gateway.py b/kerfur_core/gateway.py
+new file mode 100644
+index 0000000..dda9690
+--- /dev/null
++++ b/kerfur_core/gateway.py
+@@ -0,0 +1,129 @@
++"""Gateway: one OpenAI-compatible chat completion through LiteLLM.
++
++The core never sees a provider name. Which model answers, and what the
++fallback is, are LiteLLM config. This module only knows a URL, a model
++alias and a key.
++
++`call` blocks; run it in a worker thread. It raises on any transport or
++parse failure and the caller handles fail-soft.
++"""
++
++from __future__ import annotations
++
++import json
++import logging
++import os
++import time
++import urllib.request
++from pathlib import Path
++
++log = logging.getLogger("kerfur.gateway")
++
++KEY_NAME = "LITELLM_MASTER_KEY"
++
++
++def load_key(secrets_file: Path) -> str | None:
++    """Gateway key: environment first, then the secrets file.
++
++    Accepts `KEY=value` and `export KEY=value`, with or without quotes.
++    """
++    key = os.environ.get(KEY_NAME)
++    if key:
++        return key
++    try:
++        with open(secrets_file, "r", encoding="utf-8") as f:
++            for line in f:
++                line = line.strip()
++                if line.startswith("export "):
++                    line = line[len("export "):].lstrip()
++                if line.startswith(KEY_NAME + "="):
++                    value = line.split("=", 1)[1].strip().strip("'\"")
++                    return value or None
++    except OSError as e:
++        log.warning("secrets file unreadable: %s", e)
++    return None
++
++
++def parse_json_reply(text: str) -> dict:
++    """Parse the model's reply. Some models fence JSON even when told not to."""
++    text = text.strip()
++    if text.startswith("```"):
++        text = text.strip("`").strip()
++        if text.startswith("json"):
++            text = text[4:]
++    result = json.loads(text)
++    if not isinstance(result, dict):
++        raise ValueError("reply is not a JSON object")
++    return result
++
++
++class Gateway:
++    def __init__(self, url: str, model: str, secrets_file: Path,
++                 timeout_sec: float = 30.0, max_tokens: int = 300):
++        self.url = url
++        self.model = model
++        self.secrets_file = Path(secrets_file)
++        self.timeout = timeout_sec
++        self.max_tokens = max_tokens
++        self.api_key = load_key(self.secrets_file)
++        if not self.api_key:
++            log.warning("no %s in environment or secrets file; will retry on first call",
++                        KEY_NAME)
++        # Bookkeeping for /status.
++        self.calls = 0
++        self.failures = 0
++        self.last_ok_ts: float | None = None
++        self.last_error = ""
++
++    def call(self, system_text: str, user_text: str) -> dict:
++        self.calls += 1
++        try:
++            result = self._call(system_text, user_text)
++        except Exception as e:
++            self.failures += 1
++            self.last_error = f"{type(e).__name__}: {e}"
++            raise
++        self.last_ok_ts = time.time()
++        self.last_error = ""
++        return result
++
++    def _call(self, system_text: str, user_text: str) -> dict:
++        # Late retry: a key added after startup is picked up without a restart.
++        if not self.api_key:
++            self.api_key = load_key(self.secrets_file)
++        if not self.api_key:
++            raise RuntimeError(f"no {KEY_NAME} available")
++
++        payload = {
++            "model": self.model,
++            "max_tokens": self.max_tokens,
++            "messages": [
++                # Prefix as system message: static, cacheable.
++                {"role": "system", "content": system_text},
++                # Suffix as user message: per call.
++                {"role": "user", "content": user_text},
++            ],
++            "response_format": {"type": "json_object"},
++        }
++        req = urllib.request.Request(
++            self.url,
++            data=json.dumps(payload).encode("utf-8"),
++            headers={
++                "Content-Type": "application/json",
++                "Authorization": f"Bearer {self.api_key}",
++            },
++        )
++        with urllib.request.urlopen(req, timeout=self.timeout) as resp:
++            body = json.loads(resp.read().decode("utf-8"))
++        return parse_json_reply(body["choices"][0]["message"]["content"])
++
++    def status(self) -> dict:
++        return {
++            "url": self.url,
++            "model": self.model,
++            "key_loaded": bool(self.api_key),
++            "calls": self.calls,
++            "failures": self.failures,
++            "last_ok_ts": self.last_ok_ts,
++            "last_error": self.last_error,
++        }
+diff --git a/kerfur_core/server.py b/kerfur_core/server.py
+new file mode 100644
+index 0000000..ed0aa14
+--- /dev/null
++++ b/kerfur_core/server.py
+@@ -0,0 +1,314 @@
++"""Core service: one WebSocket for peripherals, a status endpoint, a talk page.
++
++Peripheral protocol v0 (JSON over /ws). It is a superset of what the
++Kerferface hub already carries, so the existing talk page works unchanged.
++
++  Up (peripheral -> core)
++    {"type": "hello", "id": "...", "kind": "robot|web|...",
++     "capabilities": ["text", "face", ...], "wants": ["state"]}
++        Optional. Without it the peripheral is anonymous and gets no state.
++    {"type": "address", "text": "..."}
++        Typed or spoken words. Wakes consciousness.
++    {"type": "wake", "trigger_type": "...", "content": "...", "source": "..."}
++        Any other consciousness trigger.
++    {"type": "nudge", "d_pleasure": 0.0, "d_arousal": 0.0, "d_dominance": 0.0,
++     "mode_change": "", "reason": "..."}
++        A PAD delta from a body reflex (touch and so on).
++
++  Down (core -> peripheral)
++    {"type": "say", "text": "...", "kind": "lucid",
++     "pleasure": 0.0, "arousal": 0.0, "dominance": 0.0}
++        To everyone. PAD is her state when she spoke.
++    {"type": "heard", "text": "...", "source": "..."}
++        To everyone except the sender, so all text views show one stream.
++    {"type": "quiet", "reason": "..."}
++        To the sender only: she was woken but could not answer.
++    {"type": "state", "pleasure": 0.0, "arousal": 0.0, "dominance": 0.0,
++     "mode": "default", "ts": 0.0}
++        At tick rate, only to peripherals that asked for it in hello.
++
++Unknown message types are ignored in both directions.
++"""
++
++from __future__ import annotations
++
++import asyncio
++import math
++import json
++import logging
++import time
++from contextlib import asynccontextmanager, suppress
++from dataclasses import dataclass, field
++from pathlib import Path
++
++from fastapi import FastAPI, WebSocket, WebSocketDisconnect
++from fastapi.responses import FileResponse
++
++from . import __version__
++from .affect import AffectEngine
++from .config import Config, load
++from .consciousness import Consciousness
++from .context import ContextAssembler
++from .gateway import Gateway
++from .store import MemoryStore
++
++log = logging.getLogger("kerfur.server")
++
++STATIC_DIR = Path(__file__).parent / "static"
++
++
++@dataclass
++class Peripheral:
++    ws: WebSocket
++    id: str = "anonymous"
++    kind: str = "unknown"
++    capabilities: list[str] = field(default_factory=list)
++    wants_state: bool = False
++    connected_ts: float = field(default_factory=time.time)
++
++
++def _num(value) -> float:
++    """A finite float, or 0.0. NaN in PAD would never decay back out."""
++    try:
++        x = float(value)
++    except (TypeError, ValueError):
++        return 0.0
++    return x if math.isfinite(x) else 0.0
++
++
++class Core:
++    """Everything the service holds. One instance per process."""
++
++    def __init__(self, cfg: Config, gateway=None):
++        self.cfg = cfg
++        self.started_ts = time.time()
++        self.affect = AffectEngine(cfg.decay_tau_sec, cfg.initial_mode)
++        self.store = MemoryStore(cfg.memory_db_path)
++        self.context = ContextAssembler(
++            cfg.persona_dir, self.store, self.affect,
++            core_max_tokens=cfg.core_max_tokens,
++            log_full_prompt=cfg.log_full_prompt,
++        )
++        self.gateway = gateway or Gateway(
++            cfg.llm_url, cfg.llm_model, cfg.secrets_file,
++            timeout_sec=cfg.llm_timeout_sec, max_tokens=cfg.llm_max_tokens,
++        )
++        self.consciousness = Consciousness(
++            self.context, self.affect, self.gateway, max_nudge=cfg.max_llm_nudge
++        )
++        self.peripherals: dict[WebSocket, Peripheral] = {}
++        # One wake at a time: a second trigger waits for the first reply.
++        self.wake_lock = asyncio.Lock()
++        self.last_tick_ts: float | None = None
++        self.wakes = 0
++
++    # ------------------------------------------------------------------
++    # Outbound
++    # ------------------------------------------------------------------
++
++    async def _send(self, p: Peripheral, payload: dict) -> None:
++        try:
++            await p.ws.send_text(json.dumps(payload))
++        except Exception as e:
++            log.info("dropping %s (%s): %s", p.id, p.kind, e)
++            self.peripherals.pop(p.ws, None)
++
++    async def broadcast(self, payload: dict, *, skip: Peripheral | None = None,
++                        only_state_subscribers: bool = False) -> None:
++        targets = [
++            p for p in list(self.peripherals.values())
++            if p is not skip and (p.wants_state or not only_state_subscribers)
++        ]
++        if targets:
++            await asyncio.gather(*(self._send(p, payload) for p in targets))
++
++    # ------------------------------------------------------------------
++    # Heartbeat
++    # ------------------------------------------------------------------
++
++    async def heartbeat(self) -> None:
++        """Decay affect and publish state at tick rate; reload core memory
++        on its slower period. Runs for the life of the process."""
++        period = 1.0 / self.cfg.tick_rate_hz
++        last = time.monotonic()
++        next_reload = last + self.cfg.core_reload_sec
++        while True:
++            await asyncio.sleep(period)
++            now = time.monotonic()
++            self.affect.tick(now - last)
++            last = now
++            self.last_tick_ts = time.time()
++
++            state = {"type": "state", **self.affect.snapshot(), "ts": self.last_tick_ts}
++            await self.broadcast(state, only_state_subscribers=True)
++
++            if now >= next_reload:
++                next_reload = now + self.cfg.core_reload_sec
++                try:
++                    self.context.reload_core()
++                except Exception as e:  # never let a reload kill the heartbeat
++                    log.error("core reload failed: %s", e)
++
++    # ------------------------------------------------------------------
++    # Inbound
++    # ------------------------------------------------------------------
++
++    async def on_message(self, p: Peripheral, raw: str) -> None:
++        try:
++            msg = json.loads(raw)
++        except (json.JSONDecodeError, TypeError):
++            return
++        if not isinstance(msg, dict):
++            return
++        kind = msg.get("type")
++
++        if kind == "hello":
++            p.id = str(msg.get("id") or p.id)[:64]
++            p.kind = str(msg.get("kind") or p.kind)[:32]
++            caps = msg.get("capabilities") or []
++            p.capabilities = [str(c)[:32] for c in caps][:32] if isinstance(caps, list) else []
++            wants = msg.get("wants") or []
++            p.wants_state = isinstance(wants, list) and "state" in wants
++            log.info("hello from %s (%s) caps=%s state=%s",
++                     p.id, p.kind, p.capabilities, p.wants_state)
++
++        elif kind == "address":
++            text = str(msg.get("text", "")).strip()[: self.cfg.max_address_chars]
++            if text:
++                await self.broadcast({"type": "heard", "text": text, "source": p.id}, skip=p)
++                await self._wake(p, "address", text, p.id if p.id != "anonymous" else "user")
++
++        elif kind == "wake":
++            content = str(msg.get("content", "")).strip()[: self.cfg.max_address_chars]
++            if content:
++                await self._wake(
++                    p,
++                    str(msg.get("trigger_type") or "event")[:32],
++                    content,
++                    str(msg.get("source") or p.id)[:64],
++                )
++
++        elif kind == "nudge":
++            self.affect.nudge(
++                _num(msg.get("d_pleasure")),
++                _num(msg.get("d_arousal")),
++                _num(msg.get("d_dominance")),
++                mode_change=str(msg.get("mode_change") or "")[:32],
++                reason=str(msg.get("reason") or p.id)[:120],
++            )
++        # Anything else is ignored.
++
++    async def _wake(self, p: Peripheral, trigger_type: str, content: str, source: str) -> None:
++        async with self.wake_lock:
++            self.wakes += 1
++            lucid = await self.consciousness.wake(trigger_type, content, source)
++        if lucid is None:
++            await self._send(p, {
++                "type": "quiet",
++                "reason": self.consciousness.last_failure or "no reply",
++            })
++            return
++        if not lucid.utterance:
++            return
++        await self.broadcast({
++            "type": "say",
++            "text": lucid.utterance,
++            "kind": "lucid",
++            "pleasure": lucid.pleasure,
++            "arousal": lucid.arousal,
++            "dominance": lucid.dominance,
++        })
++
++    # ------------------------------------------------------------------
++    # Status
++    # ------------------------------------------------------------------
++
++    def status(self) -> dict:
++        now = time.time()
++        return {
++            "version": __version__,
++            "uptime_sec": round(now - self.started_ts, 1),
++            "affect": self.affect.snapshot(),
++            "last_nudge_reason": self.affect.last_reason,
++            "heartbeat": {
++                "rate_hz": self.cfg.tick_rate_hz,
++                "last_tick_ts": self.last_tick_ts,
++            },
++            "peripherals": [
++                {"id": p.id, "kind": p.kind, "capabilities": p.capabilities,
++                 "wants_state": p.wants_state,
++                 "connected_sec": round(now - p.connected_ts, 1)}
++                for p in self.peripherals.values()
++            ],
++            "gateway": self.gateway.status() if hasattr(self.gateway, "status") else {},
++            "wakes": self.wakes,
++            "memory": {"ok": self.store.ok, "path": str(self.store.path),
++                       "error": self.store.error, **self.store.counts()},
++            "slots": self.context.status(),
++        }
++
++
++def create_app(cfg: Config | None = None, gateway=None) -> FastAPI:
++    cfg = cfg or load()
++
++    @asynccontextmanager
++    async def lifespan(app: FastAPI):
++        core = Core(cfg, gateway=gateway)
++        app.state.core = core
++        task = asyncio.create_task(core.heartbeat())
++        log.info("kerfur-core %s up on %s:%s", __version__, cfg.host, cfg.port)
++        try:
++            yield
++        finally:
++            task.cancel()
++            with suppress(asyncio.CancelledError):
++                await task
++            core.store.close()
++
++    app = FastAPI(title="kerfur-core", version=__version__, lifespan=lifespan)
++
++    @app.get("/status")
++    def status():
++        return app.state.core.status()
++
++    @app.get("/")
++    @app.get("/talk")
++    def talk():
++        return FileResponse(STATIC_DIR / "talk.html")
++
++    @app.websocket("/ws")
++    async def ws_endpoint(websocket: WebSocket):
++        core: Core = app.state.core
++        await websocket.accept()
++        p = Peripheral(ws=websocket)
++        core.peripherals[websocket] = p
++        log.info("peripheral connected, %d total", len(core.peripherals))
++        # Each message is handled in its own task, so a wake waiting on the
++        # LLM does not stop this socket's nudges from being read.
++        pending: set[asyncio.Task] = set()
++        try:
++            while True:
++                raw = await websocket.receive_text()
++                t = asyncio.create_task(core.on_message(p, raw))
++                pending.add(t)
++                t.add_done_callback(pending.discard)
++        except WebSocketDisconnect:
++            pass
++        finally:
++            core.peripherals.pop(websocket, None)
++            log.info("peripheral %s gone, %d remain", p.id, len(core.peripherals))
++
++    return app
++
++
++def main() -> None:
++    import uvicorn
++
++    logging.basicConfig(level=logging.INFO,
++                        format="%(asctime)s %(levelname)s %(name)s: %(message)s")
++    cfg = load()
++    uvicorn.run(create_app(cfg), host=cfg.host, port=cfg.port, log_level="info")
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/kerfur_core/static/talk.html b/kerfur_core/static/talk.html
+new file mode 100644
+index 0000000..8b190de
+--- /dev/null
++++ b/kerfur_core/static/talk.html
+@@ -0,0 +1,59 @@
++<!doctype html>
++<meta charset="utf-8">
++<meta name="viewport" content="width=device-width, initial-scale=1">
++<title>Talk to Kerfur</title>
++<style>
++  body { background:#111; color:#ddd; font-family:monospace; margin:0;
++         display:flex; flex-direction:column; height:100vh; }
++  #log { flex:1; overflow-y:auto; padding:1em; white-space:pre-wrap; }
++  .me { color:#8ab; } .her { color:#eda; } .sys { color:#666; } .other { color:#797; }
++  form { display:flex; border-top:1px solid #333; }
++  input { flex:1; background:#000; color:#ddd; border:0; padding:1em;
++          font:inherit; outline:none; }
++</style>
++<div id="log"></div>
++<form id="f"><input id="t" autocomplete="off" autofocus placeholder="say something"></form>
++<script>
++// Same page as the hub's /talk, pointed at the core. It also shows what
++// other peripherals typed ("heard") and why she stayed silent ("quiet").
++const log = document.getElementById("log");
++const input = document.getElementById("t");
++const id = "web-" + Math.random().toString(36).slice(2, 8);
++let ws = null;
++
++function line(cls, text) {
++  const d = document.createElement("div");
++  d.className = cls;
++  d.textContent = text;
++  log.appendChild(d);
++  log.scrollTop = log.scrollHeight;
++}
++
++function connect() {
++  const proto = location.protocol === "https:" ? "wss" : "ws";
++  ws = new WebSocket(`${proto}://${location.host}/ws`);
++  ws.onopen = () => {
++    ws.send(JSON.stringify({ type: "hello", id, kind: "web", capabilities: ["text"] }));
++    line("sys", "[connected]");
++  };
++  ws.onclose = () => { line("sys", "[disconnected, retrying]"); setTimeout(connect, 2000); };
++  ws.onmessage = (ev) => {
++    let msg;
++    try { msg = JSON.parse(ev.data); } catch { return; }
++    if (msg.type === "say") line("her", "kerfur: " + msg.text);
++    else if (msg.type === "heard") line("other", msg.source + ": " + msg.text);
++    else if (msg.type === "quiet") line("sys", "[no reply: " + msg.reason + "]");
++  };
++}
++
++document.getElementById("f").addEventListener("submit", (e) => {
++  e.preventDefault();
++  const text = input.value.trim();
++  if (!text || !ws || ws.readyState !== 1) return;
++  ws.send(JSON.stringify({ type: "address", text }));
++  line("me", "you: " + text);
++  input.value = "";
++});
++
++connect();
++</script>
+diff --git a/kerfur_core/store.py b/kerfur_core/store.py
+new file mode 100644
+index 0000000..551bf67
+--- /dev/null
++++ b/kerfur_core/store.py
+@@ -0,0 +1,90 @@
++"""Memory store: SQLite. Same schema the ROS context_server created, so an
++existing ~/.kerfur/memory.db opens as is.
++
++Tiers: 1 is always in the prompt (core). 2 is archival, retrieved on demand
++(not built yet). Rows are still inserted by hand; there is no automatic
++write path in this version.
++
++Fails soft: an unopenable store leaves `ok` False and reads return nothing.
++"""
++
++from __future__ import annotations
++
++import logging
++import sqlite3
++from pathlib import Path
++
++log = logging.getLogger("kerfur.store")
++
++TIER_CORE = 1
++TIER_ARCHIVAL = 2
++
++SCHEMA = """
++CREATE TABLE IF NOT EXISTS memory (
++  id          INTEGER PRIMARY KEY,
++  ts          INTEGER NOT NULL,
++  kind        TEXT    NOT NULL,
++  subject     TEXT,
++  text        TEXT    NOT NULL,
++  salience    REAL    NOT NULL,
++  tier        INTEGER NOT NULL,
++  last_seen   INTEGER NOT NULL
++);
++CREATE INDEX IF NOT EXISTS idx_memory_tier_sal ON memory(tier, salience DESC);
++"""
++
++
++class MemoryStore:
++    def __init__(self, path: Path):
++        self.path = Path(path)
++        self.db: sqlite3.Connection | None = None
++        self.error = ""
++        try:
++            self.path.parent.mkdir(parents=True, exist_ok=True)
++            db = sqlite3.connect(str(self.path), check_same_thread=False)
++            db.execute("PRAGMA journal_mode=WAL")
++            # FULL: this file is the only copy of her memory between backups.
++            db.execute("PRAGMA synchronous=FULL")
++            db.executescript(SCHEMA)
++            db.commit()
++            self.db = db
++            log.info("memory store open: %s", self.path)
++        except (sqlite3.Error, OSError) as e:
++            self.error = str(e)
++            log.error("memory store unavailable: %s", e)
++
++    @property
++    def ok(self) -> bool:
++        return self.db is not None
++
++    def core_rows(self) -> list[str] | None:
++        """Tier-1 texts, highest salience first. None if the read failed."""
++        if self.db is None:
++            return None
++        try:
++            rows = self.db.execute(
++                "SELECT text FROM memory WHERE tier = ? "
++                "ORDER BY salience DESC, last_seen DESC",
++                (TIER_CORE,),
++            ).fetchall()
++        except sqlite3.Error as e:
++            log.error("core read failed: %s", e)
++            return None
++        return [r[0] for r in rows]
++
++    def counts(self) -> dict:
++        if self.db is None:
++            return {"total": 0, "core": 0}
++        try:
++            total = self.db.execute("SELECT COUNT(*) FROM memory").fetchone()[0]
++            core = self.db.execute(
++                "SELECT COUNT(*) FROM memory WHERE tier = ?", (TIER_CORE,)
++            ).fetchone()[0]
++        except sqlite3.Error:
++            return {"total": 0, "core": 0}
++        return {"total": total, "core": core}
++
++    def close(self) -> None:
++        if self.db is not None:
++            self.db.close()
++            self.db = None
+diff --git a/pyproject.toml b/pyproject.toml
+new file mode 100644
+index 0000000..cbdb0f4
+--- /dev/null
++++ b/pyproject.toml
+@@ -0,0 +1,31 @@
++[build-system]
++requires = ["setuptools>=68"]
++build-backend = "setuptools.build_meta"
++
++[project]
++name = "kerfur-core"
++version = "0.1.0"
++description = "Kerfur's mind as a standalone service: affect, memory, context and consciousness. No ROS."
++readme = "README.md"
++requires-python = ">=3.11"
++dependencies = [
++    "fastapi>=0.110",
++    "uvicorn[standard]>=0.29",
++    "pyyaml>=6",
++]
++
++[project.optional-dependencies]
++dev = ["pytest>=8", "httpx>=0.27"]
++
++[project.scripts]
++kerfur-core = "kerfur_core.server:main"
++
++[tool.setuptools]
++packages = ["kerfur_core"]
++
++[tool.setuptools.package-data]
++kerfur_core = ["static/*"]
++
++[tool.pytest.ini_options]
++testpaths = ["tests"]
++pythonpath = ["tests"]
+diff --git a/systemd/kerfur-core.service b/systemd/kerfur-core.service
+new file mode 100644
+index 0000000..5f8d885
+--- /dev/null
++++ b/systemd/kerfur-core.service
+@@ -0,0 +1,17 @@
++# Example unit. Adjust User and the venv path, then:
++#   sudo cp systemd/kerfur-core.service /etc/systemd/system/
++#   sudo systemctl daemon-reload && sudo systemctl enable --now kerfur-core
++[Unit]
++Description=Kerfur core (mind service)
++After=network-online.target
++Wants=network-online.target
++
++[Service]
++User=roo
++Environment=KERFUR_HOME=/home/roo/.kerfur
++ExecStart=/home/roo/kerfur-core/.venv/bin/kerfur-core
++Restart=on-failure
++RestartSec=3
++
++[Install]
++WantedBy=multi-user.target
+diff --git a/tests/conftest.py b/tests/conftest.py
+new file mode 100644
+index 0000000..9fe45a9
+--- /dev/null
++++ b/tests/conftest.py
+@@ -0,0 +1,82 @@
++import sqlite3
++import time
++
++import pytest
++
++from kerfur_core.config import Config
++from kerfur_core.store import SCHEMA
++
++IDENTITY = """---
++version: 1
++slot: identity
++max_tokens: 250
++---
++
++## What she is
++Kerfur is a test fixture cat.
++"""
++
++VOICE = """---
++slot: voice
++max_tokens: 150
++---
++Short lines. No speeches.
++"""
++
++
++class FakeGateway:
++    """Stands in for LiteLLM. Records prompts, returns a canned reply."""
++
++    def __init__(self, reply=None, error=None):
++        self.reply = reply or {
++            "thinking": "they said hi",
++            "utterance": "mrrp.",
++            "pleasure": 0.2,
++            "arousal": 0.1,
++            "dominance": 0.0,
++        }
++        self.error = error
++        self.seen = []
++
++    def call(self, system_text, user_text):
++        self.seen.append((system_text, user_text))
++        if self.error:
++            raise self.error
++        return dict(self.reply)
++
++    def status(self):
++        return {"fake": True, "calls": len(self.seen)}
++
++
++@pytest.fixture
++def home(tmp_path):
++    persona = tmp_path / "persona"
++    persona.mkdir()
++    (persona / "identity.md").write_text(IDENTITY, encoding="utf-8")
++    (persona / "voice.md").write_text(VOICE, encoding="utf-8")
++    return tmp_path
++
++
++@pytest.fixture
++def cfg(home):
++    return Config(
++        home=home,
++        persona_dir=home / "persona",
++        memory_db_path=home / "memory.db",
++        secrets_file=home / "secrets.env",
++        tick_rate_hz=50.0,
++        core_reload_sec=0.05,
++    )
++
++
++def insert_memory(db_path, text, salience=0.5, tier=1):
++    db = sqlite3.connect(str(db_path))
++    db.executescript(SCHEMA)
++    now = int(time.time())
++    db.execute(
++        "INSERT INTO memory (ts, kind, subject, text, salience, tier, last_seen) "
++        "VALUES (?, 'fact', NULL, ?, ?, ?, ?)",
++        (now, text, salience, tier, now),
++    )
++    db.commit()
++    db.close()
+diff --git a/tests/test_affect.py b/tests/test_affect.py
+new file mode 100644
+index 0000000..9092d74
+--- /dev/null
++++ b/tests/test_affect.py
+@@ -0,0 +1,76 @@
++import math
++
++import pytest
++
++from kerfur_core.affect import AffectEngine
++
++
++def test_starts_neutral():
++    a = AffectEngine()
++    assert a.snapshot() == {"pleasure": 0.0, "arousal": 0.0, "dominance": 0.0,
++                            "mode": "default"}
++
++
++def test_decay_reaches_37_percent_after_one_tau():
++    a = AffectEngine(decay_tau_sec=8.0)
++    a.nudge(0.5, 0.0, 0.0)
++    start = a.pleasure
++    a.tick(8.0)
++    assert a.pleasure == pytest.approx(start * math.exp(-1))
++
++
++def test_decay_is_independent_of_tick_rate():
++    coarse, fine = AffectEngine(10.0), AffectEngine(10.0)
++    for a in (coarse, fine):
++        a.nudge(0.4, -0.3, 0.2)
++    coarse.tick(5.0)
++    for _ in range(500):
++        fine.tick(0.01)
++    assert fine.pleasure == pytest.approx(coarse.pleasure, rel=1e-9)
++    assert fine.arousal == pytest.approx(coarse.arousal, rel=1e-9)
++
++
++def test_nudge_saturates_near_the_rail():
++    a = AffectEngine()
++    a.nudge(0.5, 0.0, 0.0)
++    assert a.pleasure == pytest.approx(0.5)
++    a.nudge(0.5, 0.0, 0.0)          # half of the remaining headroom
++    assert a.pleasure == pytest.approx(0.75)
++    for _ in range(50):
++        a.nudge(1.0, 0.0, 0.0)
++    assert a.pleasure <= 1.0
++
++
++def test_negative_nudge_uses_headroom_to_the_lower_rail():
++    a = AffectEngine()
++    a.nudge(0.0, -0.5, 0.0)
++    assert a.arousal == pytest.approx(-0.5)
++    a.nudge(0.0, -0.5, 0.0)
++    assert a.arousal == pytest.approx(-0.75)
++
++
++def test_oversized_nudge_is_clamped():
++    a = AffectEngine()
++    a.nudge(5.0, -5.0, 0.0)
++    assert a.pleasure == 1.0 and a.arousal == -1.0
++
++
++def test_mode_change_and_empty_mode_keeps_current():
++    a = AffectEngine(mode="default")
++    a.nudge(mode_change="bonding", reason="cheek")
++    assert a.mode == "bonding" and a.last_reason == "cheek"
++    a.nudge(0.1, 0.0, 0.0)
++    assert a.mode == "bonding"
++
++
++def test_non_positive_dt_is_a_no_op():
++    a = AffectEngine()
++    a.nudge(0.5, 0.0, 0.0)
++    a.tick(0.0)
++    a.tick(-1.0)
++    assert a.pleasure == pytest.approx(0.5)
++
++
++def test_rejects_bad_tau():
++    with pytest.raises(ValueError):
++        AffectEngine(decay_tau_sec=0.0)
+diff --git a/tests/test_context.py b/tests/test_context.py
+new file mode 100644
+index 0000000..dc75332
+--- /dev/null
++++ b/tests/test_context.py
+@@ -0,0 +1,86 @@
++from kerfur_core.affect import AffectEngine
++from kerfur_core.context import ContextAssembler, split_frontmatter
++from kerfur_core.store import MemoryStore
++
++from conftest import insert_memory
++
++
++def make(home, **kw):
++    affect = AffectEngine()
++    store = MemoryStore(home / "memory.db")
++    return ContextAssembler(home / "persona", store, affect, **kw), affect
++
++
++def test_frontmatter_is_stripped_and_max_tokens_read(home):
++    ctx, _ = make(home)
++    assert ctx.identity.ok and ctx.identity.max_tokens == 250
++    assert "max_tokens" not in ctx.identity.body
++    assert "test fixture cat" in ctx.identity.body
++
++
++def test_no_frontmatter_passes_through():
++    meta, body = split_frontmatter("just text")
++    assert meta == {} and body == "just text"
++
++
++def test_prefix_is_stable_and_suffix_carries_the_trigger(home):
++    ctx, affect = make(home)
++    a = ctx.assemble("What woke you: [address] hello")
++    affect.nudge(0.5, 0.0, 0.0)
++    b = ctx.assemble("What woke you: [address] again")
++    assert a.cacheable_prefix == b.cacheable_prefix
++    assert a.volatile_suffix != b.volatile_suffix
++    assert a.volatile_suffix.endswith("What woke you: [address] hello")
++    assert "pleasure=+0.50" in b.volatile_suffix
++    assert not a.degraded
++
++
++def test_empty_store_is_valid_not_degraded(home):
++    ctx, _ = make(home)
++    out = ctx.assemble("x")
++    assert "What Kerfur remembers" not in out.cacheable_prefix
++    assert not out.degraded
++    assert out.slot_tokens[2] == 0
++
++
++def test_core_rows_appear_highest_salience_first(home):
++    insert_memory(home / "memory.db", "low row", salience=0.1)
++    insert_memory(home / "memory.db", "high row", salience=0.9)
++    insert_memory(home / "memory.db", "archival row", salience=1.0, tier=2)
++    ctx, _ = make(home)
++    prefix = ctx.assemble("x").cacheable_prefix
++    assert prefix.index("high row") < prefix.index("low row")
++    assert "archival row" not in prefix
++
++
++def test_core_is_cut_by_whole_rows_and_marks_degraded(home):
++    insert_memory(home / "memory.db", "one two three four five six", salience=0.9)
++    insert_memory(home / "memory.db", "seven eight nine ten eleven twelve", salience=0.5)
++    ctx, _ = make(home, core_max_tokens=10)   # header is 3 words, first row 6
++    out = ctx.assemble("x")
++    assert "one two three" in out.cacheable_prefix
++    assert "seven" not in out.cacheable_prefix
++    assert out.degraded
++
++
++def test_reload_picks_up_a_new_row(home):
++    ctx, _ = make(home)
++    before = ctx.core.hash
++    insert_memory(home / "memory.db", "she likes ear scratches")
++    assert ctx.reload_core() is True
++    assert ctx.core.hash != before
++    assert ctx.reload_core() is False
++
++
++def test_missing_persona_file_degrades_without_raising(home):
++    (home / "persona" / "voice.md").unlink()
++    ctx, _ = make(home)
++    out = ctx.assemble("x")
++    assert out.degraded
++    assert out.slot_hashes[1] == "missing"
++
++
++def test_facts_block_only_when_given(home):
++    ctx, _ = make(home)
++    assert "Facts:" not in ctx.assemble("x").volatile_suffix
++    assert "Facts:\nneck homed" in ctx.assemble("x", agent_result="neck homed").volatile_suffix
+diff --git a/tests/test_gateway_config.py b/tests/test_gateway_config.py
+new file mode 100644
+index 0000000..7e5d653
+--- /dev/null
++++ b/tests/test_gateway_config.py
+@@ -0,0 +1,72 @@
++import pytest
++
++from kerfur_core import config
++from kerfur_core.gateway import KEY_NAME, Gateway, load_key, parse_json_reply
++
++
++def test_parse_plain_and_fenced_json():
++    assert parse_json_reply('{"utterance": "hi"}') == {"utterance": "hi"}
++    assert parse_json_reply('```json\n{"utterance": "hi"}\n```') == {"utterance": "hi"}
++    assert parse_json_reply('```\n{"utterance": "hi"}\n```') == {"utterance": "hi"}
++
++
++def test_parse_rejects_non_object():
++    with pytest.raises(ValueError):
++        parse_json_reply("[1, 2]")
++
++
++@pytest.mark.parametrize("line", [
++    f"{KEY_NAME}=sk-abc",
++    f"export {KEY_NAME}=sk-abc",
++    f'export {KEY_NAME}="sk-abc"',
++    f"{KEY_NAME}='sk-abc'",
++])
++def test_key_from_secrets_file(tmp_path, monkeypatch, line):
++    monkeypatch.delenv(KEY_NAME, raising=False)
++    f = tmp_path / "secrets.env"
++    f.write_text(f"OTHER=1\n{line}\n", encoding="utf-8")
++    assert load_key(f) == "sk-abc"
++
++
++def test_environment_wins_over_file(tmp_path, monkeypatch):
++    monkeypatch.setenv(KEY_NAME, "from-env")
++    f = tmp_path / "secrets.env"
++    f.write_text(f"{KEY_NAME}=from-file\n", encoding="utf-8")
++    assert load_key(f) == "from-env"
++
++
++def test_missing_key_fails_the_call_and_is_counted(tmp_path, monkeypatch):
++    monkeypatch.delenv(KEY_NAME, raising=False)
++    g = Gateway("http://127.0.0.1:1/v1", "m", tmp_path / "nope.env")
++    with pytest.raises(RuntimeError):
++        g.call("sys", "user")
++    s = g.status()
++    assert s["calls"] == 1 and s["failures"] == 1 and "RuntimeError" in s["last_error"]
++
++
++def test_config_defaults_and_overlay(tmp_path, monkeypatch):
++    monkeypatch.setenv("KERFUR_HOME", str(tmp_path))
++    cfg = config.load()
++    assert cfg.memory_db_path == tmp_path / "memory.db"
++    assert cfg.decay_tau_sec == 25.0
++
++    (tmp_path / "core.toml").write_text(
++        'port = 9000\n[affect]\ndecay_tau_sec = 40\n[llm]\nllm_model = "kerfur-local"\n'
++        '[paths]\npersona_dir = "/srv/persona"\n',
++        encoding="utf-8",
++    )
++    cfg = config.load()
++    assert cfg.port == 9000
++    assert cfg.decay_tau_sec == 40.0
++    assert cfg.llm_model == "kerfur-local"
++    assert str(cfg.persona_dir) == "/srv/persona"
++
++
++def test_config_rejects_unknown_and_mistyped_keys(tmp_path, monkeypatch):
++    monkeypatch.setenv("KERFUR_HOME", str(tmp_path))
++    (tmp_path / "core.toml").write_text("decay_tau = 40\n", encoding="utf-8")
++    with pytest.raises(ValueError, match="unknown setting"):
++        config.load()
++    (tmp_path / "core.toml").write_text('port = "9000"\n', encoding="utf-8")
++    with pytest.raises(ValueError, match="wrong type"):
++        config.load()
+diff --git a/tests/test_server.py b/tests/test_server.py
+new file mode 100644
+index 0000000..567d3ea
+--- /dev/null
++++ b/tests/test_server.py
+@@ -0,0 +1,167 @@
++import time
++
++import pytest
++from fastapi.testclient import TestClient
++
++from kerfur_core.server import create_app
++
++from conftest import FakeGateway, insert_memory
++
++
++def until(ws, wanted, limit=50):
++    """Read messages until one of the wanted type arrives."""
++    for _ in range(limit):
++        msg = ws.receive_json()
++        if msg.get("type") == wanted:
++            return msg
++    raise AssertionError(f"no '{wanted}' message within {limit} messages")
++
++
++def test_address_wakes_her_and_the_reply_comes_back(cfg):
++    gw = FakeGateway()
++    with TestClient(create_app(cfg, gateway=gw)) as client:
++        with client.websocket_connect("/ws") as ws:
++            ws.send_json({"type": "address", "text": "hello kerfur"})
++            say = until(ws, "say")
++    assert say["text"] == "mrrp."
++    assert say["kind"] == "lucid"
++    system_text, user_text = gw.seen[0]
++    assert "test fixture cat" in system_text
++    assert "What woke you: [address] hello kerfur" in user_text
++    assert "Respond ONLY with a JSON object" in user_text
++
++
++def test_hub_style_client_without_hello_works(cfg):
++    """The existing talk page never sends hello; it must still get replies
++    and must not be sent state."""
++    with TestClient(create_app(cfg, gateway=FakeGateway())) as client:
++        with client.websocket_connect("/ws") as ws:
++            ws.send_json({"type": "address", "text": "hi"})
++            first = ws.receive_json()
++    assert first["type"] == "say"
++
++
++def test_reply_nudges_affect_and_the_nudge_is_clamped(cfg):
++    gw = FakeGateway(reply={"utterance": "!", "pleasure": 9.0, "arousal": -9.0,
++                            "dominance": "junk"})
++    with TestClient(create_app(cfg, gateway=gw)) as client:
++        with client.websocket_connect("/ws") as ws:
++            ws.send_json({"type": "address", "text": "boo"})
++            say = until(ws, "say")
++            affect = client.get("/status").json()["affect"]
++    # PAD on the utterance is her state before her own nudge.
++    assert say["pleasure"] == 0.0
++    # 9.0 clamped to max_llm_nudge (0.5), then decaying.
++    assert 0.3 < affect["pleasure"] <= 0.5
++    assert -0.5 <= affect["arousal"] < -0.3
++    assert affect["dominance"] == 0.0
++
++
++def test_gateway_failure_is_soft_and_reported_to_the_sender(cfg):
++    gw = FakeGateway(error=ConnectionError("litellm down"))
++    with TestClient(create_app(cfg, gateway=gw)) as client:
++        with client.websocket_connect("/ws") as ws:
++            ws.send_json({"type": "address", "text": "anyone?"})
++            quiet = until(ws, "quiet")
++            ok = client.get("/status").status_code
++    assert "litellm down" in quiet["reason"]
++    assert ok == 200
++
++
++def test_body_nudge_moves_pad_and_mode(cfg):
++    with TestClient(create_app(cfg, gateway=FakeGateway())) as client:
++        with client.websocket_connect("/ws") as ws:
++            ws.send_json({"type": "hello", "id": "head", "kind": "robot",
++                          "capabilities": ["face", "touch"], "wants": ["state"]})
++            ws.send_json({"type": "nudge", "d_pleasure": 0.4, "d_arousal": -0.2,
++                          "mode_change": "bonding", "reason": "touch cheek_l"})
++            for _ in range(50):
++                state = until(ws, "state")
++                if state["mode"] == "bonding":
++                    break
++            status = client.get("/status").json()
++    assert state["pleasure"] > 0.2 and state["arousal"] < 0.0
++    assert status["last_nudge_reason"] == "touch cheek_l"
++    assert status["peripherals"][0]["id"] == "head"
++    assert status["peripherals"][0]["wants_state"] is True
++
++
++def test_affect_decays_while_nothing_happens(cfg):
++    cfg.decay_tau_sec = 0.2
++    with TestClient(create_app(cfg, gateway=FakeGateway())) as client:
++        with client.websocket_connect("/ws") as ws:
++            ws.send_json({"type": "nudge", "d_pleasure": 0.5})
++            time.sleep(0.1)
++            early = client.get("/status").json()["affect"]["pleasure"]
++            time.sleep(1.0)
++            late = client.get("/status").json()["affect"]["pleasure"]
++    assert 0.0 < late < early < 0.5
++    assert late < 0.02
++
++
++def test_one_stream_other_peripherals_see_what_was_typed_and_the_reply(cfg):
++    with TestClient(create_app(cfg, gateway=FakeGateway())) as client:
++        with client.websocket_connect("/ws") as web, client.websocket_connect("/ws") as robot:
++            web.send_json({"type": "hello", "id": "web-1", "kind": "web"})
++            robot.send_json({"type": "hello", "id": "head", "kind": "robot"})
++            time.sleep(0.05)
++            web.send_json({"type": "address", "text": "good girl"})
++            heard = until(robot, "heard")
++            say_robot = until(robot, "say")
++            say_web = until(web, "say")
++    assert heard == {"type": "heard", "text": "good girl", "source": "web-1"}
++    assert say_robot["text"] == say_web["text"] == "mrrp."
++
++
++def test_wake_message_and_input_cap(cfg):
++    cfg.max_address_chars = 10
++    gw = FakeGateway()
++    with TestClient(create_app(cfg, gateway=gw)) as client:
++        with client.websocket_connect("/ws") as ws:
++            ws.send_json({"type": "wake", "trigger_type": "event",
++                          "content": "x" * 100, "source": "home_assistant"})
++            until(ws, "say")
++    assert "[event] " + "x" * 10 + "\n" in gw.seen[0][1]
++    assert "x" * 11 not in gw.seen[0][1]
++
++
++def test_garbage_is_ignored(cfg):
++    with TestClient(create_app(cfg, gateway=FakeGateway())) as client:
++        with client.websocket_connect("/ws") as ws:
++            ws.send_text("not json")
++            ws.send_text("[1,2,3]")
++            ws.send_json({"type": "lookAt", "x": 0.1, "y": 0.2})
++            ws.send_json({"type": "nudge", "d_pleasure": "nan-ish"})
++            ws.send_text('{"type": "nudge", "d_pleasure": NaN, "d_arousal": Infinity}')
++            ws.send_json({"type": "address", "text": "   "})
++            ws.send_json({"type": "address", "text": "still alive?"})
++            assert until(ws, "say")["text"] == "mrrp."
++            affect = client.get("/status").json()["affect"]
++    assert affect["pleasure"] == affect["pleasure"]      # not NaN
++    assert abs(affect["arousal"]) <= 1.0
++
++
++def test_core_memory_row_reaches_the_prompt_after_reload(cfg):
++    gw = FakeGateway()
++    with TestClient(create_app(cfg, gateway=gw)) as client:
++        insert_memory(cfg.memory_db_path, "Rain built her")
++        time.sleep(0.3)            # core_reload_sec is 0.05 in the test config
++        with client.websocket_connect("/ws") as ws:
++            ws.send_json({"type": "address", "text": "who made you"})
++            until(ws, "say")
++        status = client.get("/status").json()
++    assert "- Rain built her" in gw.seen[0][0]
++    assert status["memory"] == {"ok": True, "path": str(cfg.memory_db_path),
++                                "error": "", "total": 1, "core": 1}
++
++
++def test_status_shape_and_talk_page(cfg):
++    with TestClient(create_app(cfg, gateway=FakeGateway())) as client:
++        time.sleep(0.1)
++        s = client.get("/status").json()
++        page = client.get("/talk")
++    assert set(s) >= {"version", "uptime_sec", "affect", "heartbeat", "peripherals",
++                      "gateway", "wakes", "memory", "slots"}
++    assert s["heartbeat"]["last_tick_ts"] is not None
++    assert s["slots"]["identity"]["ok"] is True
++    assert page.status_code == 200 and "Talk to Kerfur" in page.text
+-- 
+2.43.0
+

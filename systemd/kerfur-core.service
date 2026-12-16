@@ -1,0 +1,17 @@
+# Example unit. Adjust User and the venv path, then:
+#   sudo cp systemd/kerfur-core.service /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now kerfur-core
+[Unit]
+Description=Kerfur core (mind service)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=roo
+Environment=KERFUR_HOME=/home/roo/.kerfur
+ExecStart=/home/roo/kerfur-core/.venv/bin/kerfur-core
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

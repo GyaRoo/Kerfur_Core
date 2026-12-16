@@ -1,0 +1,208 @@
+"""Context assembly: builds the prompt consciousness sends to the LLM.
+
+Ported from kerfur_memory/context_server.py. Single owner of prompt text.
+
+Four slots:
+  identity  - who she is (persona/identity.md, cacheable)
+  voice     - output contract (persona/voice.md, cacheable)
+  core      - tier-1 memory rows (SQLite, cacheable, reloaded on a timer)
+  snapshot  - live PAD state (volatile)
+
+The result is split at the cache boundary: cacheable_prefix changes only
+when a file or a core row changes; volatile_suffix changes every call.
+
+Fails soft: a missing file or an unreadable store sets `degraded` instead
+of raising. There is no stale-PAD case any more: affect lives in this
+process, so the snapshot is always current.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import logging
+from dataclasses import dataclass
+from pathlib import Path
+
+import yaml
+
+from .affect import AffectEngine
+from .store import MemoryStore
+
+log = logging.getLogger("kerfur.context")
+
+HASH_LEN = 12
+CORE_HEADER = "What Kerfur remembers:"
+
+
+@dataclass
+class Slot:
+    name: str
+    body: str
+    hash: str
+    max_tokens: int
+    ok: bool
+
+
+@dataclass
+class Assembled:
+    cacheable_prefix: str
+    volatile_suffix: str
+    slot_hashes: list[str]
+    slot_tokens: list[int]
+    degraded: bool
+
+
+def short_hash(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:HASH_LEN]
+
+
+def count_tokens(text: str) -> int:
+    """Whitespace words. A budget estimate, not a real tokenizer."""
+    return len(text.split())
+
+
+def split_frontmatter(raw: str) -> tuple[dict, str]:
+    stripped = raw.lstrip()
+    if not stripped.startswith("---"):
+        return {}, raw
+    parts = stripped.split("---", 2)
+    if len(parts) < 3:
+        return {}, raw
+    try:
+        meta = yaml.safe_load(parts[1]) or {}
+    except yaml.YAMLError as e:
+        log.warning("frontmatter unreadable, ignoring it: %s", e)
+        meta = {}
+    if not isinstance(meta, dict):
+        meta = {}
+    return meta, parts[2].strip()
+
+
+def _cap(text: str, max_tokens: int, slot_name: str) -> tuple[str, bool]:
+    words = text.split()
+    if len(words) <= max_tokens:
+        return text, False
+    log.warning("slot '%s' truncated: %d > %d tokens", slot_name, len(words), max_tokens)
+    return " ".join(words[:max_tokens]), True
+
+
+class ContextAssembler:
+    def __init__(self, persona_dir: Path, store: MemoryStore, affect: AffectEngine,
+                 core_max_tokens: int = 500, log_full_prompt: bool = False):
+        self.persona_dir = Path(persona_dir)
+        self.store = store
+        self.affect = affect
+        self.core_max_tokens = core_max_tokens
+        self.log_full_prompt = log_full_prompt
+
+        self.identity = self._load_slot("identity", default_max=250)
+        self.voice = self._load_slot("voice", default_max=150)
+        self.core = self._load_core()
+        log.info(
+            "slots loaded: identity=%s (ok=%s) voice=%s (ok=%s) core=%s (ok=%s, %d tok)",
+            self.identity.hash, self.identity.ok, self.voice.hash, self.voice.ok,
+            self.core.hash, self.core.ok, count_tokens(self.core.body),
+        )
+
+    # ------------------------------------------------------------------
+    # Slots
+    # ------------------------------------------------------------------
+
+    def _load_slot(self, name: str, default_max: int) -> Slot:
+        path = self.persona_dir / f"{name}.md"
+        try:
+            raw = path.read_text(encoding="utf-8")
+        except OSError as e:
+            log.error("slot '%s' unavailable: %s", name, e)
+            return Slot(name, "", "missing", default_max, False)
+        meta, body = split_frontmatter(raw)
+        try:
+            max_tokens = int(meta.get("max_tokens", default_max))
+        except (TypeError, ValueError):
+            max_tokens = default_max
+        return Slot(name, body, short_hash(body), max_tokens, True)
+
+    def _load_core(self) -> Slot:
+        """Tier-1 rows, highest salience first, cut at core_max_tokens by
+        whole rows. A row that does not fit is dropped, never cut mid-sentence."""
+        if not self.store.ok:
+            return Slot("core", "", "nostore", self.core_max_tokens, False)
+        rows = self.store.core_rows()
+        if rows is None:
+            return Slot("core", "", "readfail", self.core_max_tokens, False)
+
+        lines, used, dropped = [CORE_HEADER], count_tokens(CORE_HEADER), 0
+        for text in rows:
+            t = count_tokens(text)
+            if used + t > self.core_max_tokens:
+                dropped += 1
+                continue
+            lines.append(f"- {text}")
+            used += t
+        if dropped:
+            log.warning("core truncated: %d row(s) over %d tokens",
+                        dropped, self.core_max_tokens)
+        # No rows is valid, not degraded: she just remembers nothing yet.
+        body = "\n".join(lines) if len(lines) > 1 else ""
+        return Slot("core", body, short_hash(body), self.core_max_tokens, dropped == 0)
+
+    def reload_core(self) -> bool:
+        """Re-read tier-1 rows. Returns True if the slot changed."""
+        new = self._load_core()
+        changed = new.hash != self.core.hash
+        if changed:
+            log.info("core changed: %s -> %s (%d tok)",
+                     self.core.hash, new.hash, count_tokens(new.body))
+        self.core = new
+        return changed
+
+    # ------------------------------------------------------------------
+    # Assembly
+    # ------------------------------------------------------------------
+
+    def _snapshot(self) -> str:
+        s = self.affect.snapshot()
+        return (
+            "Current state:\n"
+            f"pleasure={s['pleasure']:+.2f} arousal={s['arousal']:+.2f} "
+            f"dominance={s['dominance']:+.2f} mode={s['mode']}"
+        )
+
+    def assemble(self, trigger_text: str, agent_result: str = "",
+                 pass_type: str = "render") -> Assembled:
+        identity_body, t1 = _cap(self.identity.body, self.identity.max_tokens, "identity")
+        voice_body, t2 = _cap(self.voice.body, self.voice.max_tokens, "voice")
+        truncated = t1 or t2 or not self.core.ok
+
+        prefix_parts = [identity_body, voice_body]
+        if self.core.body:
+            prefix_parts.append(self.core.body)
+        prefix = "\n\n".join(prefix_parts)
+
+        snapshot = self._snapshot()
+        suffix_parts = [snapshot]
+        if agent_result:
+            suffix_parts.append("Facts:\n" + agent_result)
+        suffix_parts.append(trigger_text)
+        suffix = "\n\n".join(suffix_parts)
+
+        out = Assembled(
+            cacheable_prefix=prefix,
+            volatile_suffix=suffix,
+            slot_hashes=[self.identity.hash, self.voice.hash, self.core.hash,
+                         short_hash(snapshot)],
+            slot_tokens=[count_tokens(identity_body), count_tokens(voice_body),
+                         count_tokens(self.core.body), count_tokens(snapshot)],
+            degraded=(not self.identity.ok or not self.voice.ok or truncated),
+        )
+        log.info("assembled [%s] hashes=%s tokens=%s degraded=%s", pass_type,
+                 "/".join(out.slot_hashes), out.slot_tokens, out.degraded)
+        if self.log_full_prompt:
+            log.info("--- PREFIX ---\n%s\n--- SUFFIX ---\n%s\n--- END ---", prefix, suffix)
+        return out
+
+    def status(self) -> dict:
+        return {
+            s.name: {"hash": s.hash, "ok": s.ok, "tokens": count_tokens(s.body)}
+            for s in (self.identity, self.voice, self.core)
+        }
