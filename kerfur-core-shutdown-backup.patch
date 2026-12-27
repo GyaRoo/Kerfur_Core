@@ -1,0 +1,1853 @@
+From dc0a290c91e52f1fcd90825567bf37e63c637358 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 26 Dec 2026 22:10:14 -0500
+Subject: [PATCH] Controlled shutdown, start-up recovery and backup
+
+- shutdown.py: one sequence (admit, notify, drain, persist, database,
+  marker, backup, exit), fail-soft per step, no model calls
+- SIGTERM and POST /shutdown both enter through Core.request_shutdown
+- kerfurshutdown command: sequence, then poweroff (default), --reboot
+  or --service
+- state.py: affect persisted every state_persist_sec and at shutdown,
+  restored and aged by time off at start; clean-shutdown marker
+- backup.py: dated rsync snapshots of ~/.kerfur with a timeout, used by
+  the shutdown sequence and the kerfur-backup timer
+- wake_state added to state messages and /status
+---
+ README.md                     |  76 +++++++-
+ core.example.toml             |  14 ++
+ kerfur_core/__init__.py       |   2 +-
+ kerfur_core/affect.py         |  18 ++
+ kerfur_core/backup.py         | 190 ++++++++++++++++++
+ kerfur_core/cli.py            | 140 +++++++++++++
+ kerfur_core/config.py         |  14 ++
+ kerfur_core/server.py         | 181 +++++++++++++++--
+ kerfur_core/shutdown.py       | 223 +++++++++++++++++++++
+ kerfur_core/state.py          |  68 +++++++
+ kerfur_core/store.py          |  16 ++
+ pyproject.toml                |   4 +-
+ systemd/kerfur-backup.service |  14 ++
+ systemd/kerfur-backup.timer   |  10 +
+ systemd/kerfur-core.service   |   7 +
+ tests/test_backup.py          | 170 ++++++++++++++++
+ tests/test_shutdown.py        | 356 ++++++++++++++++++++++++++++++++++
+ 17 files changed, 1484 insertions(+), 19 deletions(-)
+ create mode 100644 kerfur_core/backup.py
+ create mode 100644 kerfur_core/cli.py
+ create mode 100644 kerfur_core/shutdown.py
+ create mode 100644 kerfur_core/state.py
+ create mode 100644 systemd/kerfur-backup.service
+ create mode 100644 systemd/kerfur-backup.timer
+ create mode 100644 tests/test_backup.py
+ create mode 100644 tests/test_shutdown.py
+
+diff --git a/README.md b/README.md
+index 84bd0e1..5addeaf 100644
+--- a/README.md
++++ b/README.md
+@@ -49,6 +49,9 @@ Everything persistent lives under `~/.kerfur` (override with `KERFUR_HOME`):
+   core.toml        optional settings; see core.example.toml
+   secrets.env      LITELLM_MASTER_KEY=...
+   memory.db        created on first start; an existing one opens as is
++  state.json       affect between runs (written by the service)
++  shutdown.json    clean-shutdown marker (written by the service)
++  backup.json      result of the last backup
+   persona/
+     identity.md
+     voice.md
+@@ -78,6 +81,76 @@ runs on the same box.
+ 
+ `systemd/kerfur-core.service` is an example unit.
+ 
++## Shutdown
++
++The core is meant to stay on. Stopping it goes through one sequence
++(`kerfur_core/shutdown.py`), whatever started it:
++
++| Step | What happens |
++|---|---|
++| admit | `wake_state` becomes `shutting_down`; new wakes get `quiet {reason: shutdown}` |
++| notify | Every peripheral gets a last `state`, then `quiet {reason: shutdown}` |
++| drain | A reply in progress may finish (`shutdown_inflight_sec`), then it is cancelled |
++| persist | The heartbeat stops; affect goes to `~/.kerfur/state.json` |
++| database | WAL checkpoint, store closed |
++| marker | `~/.kerfur/shutdown.json` written with `clean: true`; sockets closed |
++| backup | `~/.kerfur` copied to `backup_target`, with `backup_timeout_sec` |
++| exit | Marker rewritten with the backup result; the process exits with status 0 |
++
++A step that fails or times out is recorded and the next one still runs. There
++are no model calls in the sequence. A failed or skipped backup never blocks it.
++
++Triggers:
++
++```
++kerfurshutdown             # sequence, then power the host off
++kerfurshutdown --reboot    # sequence, then reboot
++kerfurshutdown --service   # sequence only; the host stays up
++```
++
++`systemctl stop kerfur-core` and a plain `systemctl poweroff` send SIGTERM,
++which runs the same sequence (as mode `service`). `POST /shutdown
++{"mode": "service|reboot|halt"}` is what the command uses; by default it
++answers only to requests from the machine itself. `Core.request_shutdown()`
++is the single entry point a future shutdown tool will call.
++
++The service never powers the host off itself. The command does that, after
++the service has exited, using `systemctl poweroff` (and `sudo` if needed).
++After a halt the board stays powered until power is cut.
++
++On start, the core restores affect from `state.json` and ages it by the time
++she was off. If `state.json` exists but the marker does not, the last stop
++was not clean: it runs SQLite's `quick_check` and reports the result under
++`last_stop` in `/status`. Affect is also written every `state_persist_sec`,
++so a power cut loses at most that much.
++
++## Backup
++
++Set `backup_target` in `core.toml` to an rsync destination on another machine.
++Each backup is a dated directory there; unchanged files are hard links to the
++previous snapshot. `secrets.env` is left out unless `backup_include_secrets`
++is true. The database is snapshotted with `VACUUM INTO`, so backing up while
++the service runs is safe.
++
++One-time setup, from the core:
++
++```
++ssh-keygen -t ed25519 -f ~/.ssh/kerfur_backup -N ""
++ssh-copy-id -i ~/.ssh/kerfur_backup.pub roo@<target-ip>
++ssh -i ~/.ssh/kerfur_backup roo@<target-ip> true     # accepts the host key once
++kerfur-backup                                        # first snapshot, by hand
++```
++
++`kerfur-backup` is what `systemd/kerfur-backup.timer` runs (daily at 04:00).
++The shutdown sequence calls the same code. The last result is in
++`~/.kerfur/backup.json` and under `backup` in `/status`.
++
++To restore: stop the service, copy a snapshot directory over `~/.kerfur`, put
++`secrets.env` back, start the service.
++
++Old snapshots are not pruned. Her home is small; prune on the target when it
++matters.
++
+ ## Peripheral protocol (v0)
+ 
+ JSON over `/ws`. A superset of what the Kerferface hub carries.
+@@ -98,7 +171,7 @@ Down, core to peripheral:
+ | `{"type":"say","text","kind","pleasure","arousal","dominance"}` | Everyone | Her reply. PAD is her state when she spoke. |
+ | `{"type":"heard","text","source"}` | Everyone but the sender | What someone typed. |
+ | `{"type":"quiet","reason"}` | The sender | She was woken but could not answer. |
+-| `{"type":"state","pleasure","arousal","dominance","mode","ts"}` | Peripherals that asked | At `tick_rate_hz`. |
++| `{"type":"state","pleasure","arousal","dominance","mode","wake_state","ts"}` | Peripherals that asked | At `tick_rate_hz`. `wake_state` is `awake` or `shutting_down`. |
+ 
+ Unknown types are ignored both ways.
+ 
+@@ -111,7 +184,6 @@ These map one to one onto the ROS side for a later bridge node:
+ - Conversation history: each wake is single-shot, as it was in ROS.
+ - Automatic memory writes: tier-1 rows are still inserted by hand.
+ - Mood (the slow layer), the appraisal table and LLM interpretation.
+-- PAD persistence across restarts: she starts neutral.
+ - The face and blabber score: `say` carries text only, so a browser gets chat
+   but not her face. That is phase B.
+ - Authentication: the socket trusts the network it is on.
+diff --git a/core.example.toml b/core.example.toml
+index d0255cb..24ec05b 100644
+--- a/core.example.toml
++++ b/core.example.toml
+@@ -26,6 +26,20 @@ log_full_prompt = false     # true prints every prompt to the log
+ [input]
+ max_address_chars = 500
+ 
++[shutdown]
++state_persist_sec = 30.0        # affect is written to state.json this often
++shutdown_deadline_sec = 30.0    # budget for every step before the backup
++shutdown_inflight_sec = 10.0    # a reply in progress may take this long to finish
++shutdown_local_only = true      # POST /shutdown only from this machine
++
++[backup]
++# Not a default: with no target the backup is skipped and reported as such.
++# Use the literal IP. The directory is created by rsync on first run.
++# backup_target = "roo@192.168.88.20:kerfur-backups"
++# backup_ssh_key = "~/.ssh/kerfur_backup"
++backup_timeout_sec = 60.0
++backup_include_secrets = false  # true also copies secrets.env to the target
++
+ # [paths]                   # default to locations under ~/.kerfur
+ # persona_dir = "~/.kerfur/persona"
+ # memory_db_path = "~/.kerfur/memory.db"
+diff --git a/kerfur_core/__init__.py b/kerfur_core/__init__.py
+index 1727011..e85415b 100644
+--- a/kerfur_core/__init__.py
++++ b/kerfur_core/__init__.py
+@@ -1,3 +1,3 @@
+ """Kerfur core: her mind as a standalone service. No ROS in here."""
+ 
+-__version__ = "0.1.0"
++__version__ = "0.2.0"
+diff --git a/kerfur_core/affect.py b/kerfur_core/affect.py
+index 7c79ad1..e4dda2c 100644
+--- a/kerfur_core/affect.py
++++ b/kerfur_core/affect.py
+@@ -52,6 +52,24 @@ class AffectEngine:
+         self.arousal *= k
+         self.dominance *= k
+ 
++    def restore(self, state: dict, elapsed_sec: float = 0.0) -> None:
++        """Load a persisted snapshot, then age it by the time she was off.
++        Anything missing or non-finite in the snapshot becomes neutral."""
++        def axis(name: str) -> float:
++            try:
++                x = float(state.get(name, 0.0))
++            except (TypeError, ValueError):
++                return 0.0
++            return clamp(x) if math.isfinite(x) else 0.0
++
++        self.pleasure = axis("pleasure")
++        self.arousal = axis("arousal")
++        self.dominance = axis("dominance")
++        mode = state.get("mode")
++        if isinstance(mode, str) and mode:
++            self.mode = mode
++        self.tick(elapsed_sec)
++
+     def snapshot(self) -> dict:
+         return {
+             "pleasure": self.pleasure,
+diff --git a/kerfur_core/backup.py b/kerfur_core/backup.py
+new file mode 100644
+index 0000000..c1c75e1
+--- /dev/null
++++ b/kerfur_core/backup.py
+@@ -0,0 +1,190 @@
++"""Backup: a dated copy of her home on another machine.
++
++One function, used two ways: by the shutdown sequence (database already
++closed) and by the kerfur-backup timer (service running). Both go through
++the same steps, so there is one path to trust.
++
++  1. Stage a copy of ~/.kerfur in ~/.kerfur/.backup-staging. The database is
++     not copied as a file: SQLite writes a consistent snapshot of it with
++     VACUUM INTO, which is safe while the service has it open.
++  2. rsync the staging directory to <backup_target>/<YYYYMMDD-HHMMSS>/.
++     Files unchanged since the previous snapshot are hard links to it
++     (--link-dest), so each snapshot is complete but costs little space.
++  3. Record the result in ~/.kerfur/backup.json, and the snapshot name in
++     ~/.kerfur/backup.last for the next run's --link-dest.
++
++It never raises. The caller gets a BackupResult whatever happened.
++Old snapshots are not pruned here; that is left to the target machine.
++"""
++
++from __future__ import annotations
++
++import fnmatch
++import logging
++import shutil
++import sqlite3
++import subprocess
++import sys
++import time
++from dataclasses import asdict, dataclass
++from pathlib import Path
++
++from .config import Config, load
++from .state import read_json, write_json_atomic
++
++log = logging.getLogger("kerfur.backup")
++
++STAGING_DIR = ".backup-staging"
++LAST_FILE = "backup.last"
++RESULT_FILE = "backup.json"
++SSH_CONNECT_TIMEOUT_SEC = 5
++
++
++@dataclass
++class BackupResult:
++    ok: bool
++    skipped: bool          # True when it was never attempted (no target set)
++    detail: str
++    snapshot: str = ""
++    sec: float = 0.0
++    ts: float = 0.0
++    reason: str = ""       # "shutdown" or "timer"
++
++
++def _snapshot_db(src: Path, dst: Path) -> str:
++    """A consistent copy of the database. Returns "" or a note for the result."""
++    if not src.exists():
++        return "no database yet"
++    try:
++        db = sqlite3.connect(f"file:{src}?mode=ro", uri=True, timeout=5.0)
++        try:
++            db.execute("VACUUM INTO ?", (str(dst),))
++        finally:
++            db.close()
++        return ""
++    except sqlite3.Error as e:
++        # A damaged database is exactly when a copy matters. Take the raw
++        # files and say so, rather than back up nothing.
++        log.error("database snapshot failed (%s); copying the raw files", e)
++        dst.unlink(missing_ok=True)
++        for suffix in ("", "-wal", "-shm"):
++            raw = src.with_name(src.name + suffix)
++            if raw.exists():
++                shutil.copy2(raw, dst.with_name(dst.name + suffix))
++        return f"database copied raw, snapshot failed: {e}"
++
++
++def _stage(cfg: Config, stage: Path) -> str:
++    home = cfg.home
++    db_names = {cfg.memory_db_path.name + s for s in ("", "-wal", "-shm")}
++    db_in_home = cfg.memory_db_path.parent == home
++
++    def ignore(directory: str, names: list[str]) -> set[str]:
++        skip = {n for n in names if fnmatch.fnmatch(n, "*.tmp")}
++        if Path(directory) == home:
++            skip |= {STAGING_DIR, LAST_FILE, RESULT_FILE} & set(names)
++            if db_in_home:
++                skip |= db_names & set(names)
++            if not cfg.backup_include_secrets:
++                skip |= {cfg.secrets_file.name} & set(names)
++        return skip
++
++    shutil.rmtree(stage, ignore_errors=True)
++    shutil.copytree(home, stage, ignore=ignore)
++    # A persona directory configured outside her home still belongs to her.
++    if cfg.persona_dir.exists() and home not in cfg.persona_dir.parents:
++        shutil.copytree(cfg.persona_dir, stage / "persona", dirs_exist_ok=True)
++    return _snapshot_db(cfg.memory_db_path, stage / "memory.db")
++
++
++def _rsync_command(cfg: Config, stage: Path, name: str, last: str, io_timeout: int) -> list[str]:
++    target = cfg.backup_target.rstrip("/")
++    cmd = ["rsync", "-a", f"--timeout={io_timeout}"]
++    if ":" in target:  # remote; a plain path is a local directory
++        ssh = f"ssh -o BatchMode=yes -o ConnectTimeout={SSH_CONNECT_TIMEOUT_SEC}"
++        if cfg.backup_ssh_key:
++            ssh += f" -i {Path(cfg.backup_ssh_key).expanduser()}"
++        cmd += ["-e", ssh]
++    if last:
++        cmd.append(f"--link-dest=../{last}")
++    cmd += [f"{stage}/", f"{target}/{name}/"]
++    return cmd
++
++
++def run(cfg: Config, reason: str = "timer", runner=subprocess.run) -> BackupResult:
++    """Do one backup. `runner` is subprocess.run; tests pass a stand-in."""
++    started = time.monotonic()
++    result = BackupResult(ok=False, skipped=False, detail="", ts=time.time(), reason=reason)
++
++    def remaining() -> float:
++        return cfg.backup_timeout_sec - (time.monotonic() - started)
++
++    stage = cfg.home / STAGING_DIR
++    try:
++        if not cfg.backup_target:
++            result.skipped = True
++            result.detail = "no backup_target configured"
++            return result
++
++        note = _stage(cfg, stage)
++        if remaining() <= 1.0:
++            result.detail = "timed out while staging"
++            return result
++
++        name = time.strftime("%Y%m%d-%H%M%S", time.localtime(result.ts))
++        try:
++            last = (cfg.home / LAST_FILE).read_text(encoding="utf-8").strip()
++        except OSError:
++            last = ""
++        if "/" in last or last.startswith("."):
++            last = ""  # only ever a bare snapshot name
++
++        cmd = _rsync_command(cfg, stage, name, last, io_timeout=max(1, int(remaining())))
++        try:
++            proc = runner(cmd, capture_output=True, text=True, timeout=remaining())
++        except subprocess.TimeoutExpired:
++            result.detail = f"timed out after {cfg.backup_timeout_sec:.0f} s"
++            return result
++        except FileNotFoundError:
++            result.detail = "rsync is not installed"
++            return result
++
++        if proc.returncode != 0:
++            err = (proc.stderr or "").strip().splitlines()
++            result.detail = f"rsync exit {proc.returncode}: {err[-1] if err else 'no message'}"
++            return result
++
++        result.ok = True
++        result.snapshot = name
++        result.detail = note or "ok"
++        (cfg.home / LAST_FILE).write_text(name + "\n", encoding="utf-8")
++        return result
++    except Exception as e:  # a backup must never take the caller down
++        result.detail = f"{type(e).__name__}: {e}"
++        return result
++    finally:
++        shutil.rmtree(stage, ignore_errors=True)
++        result.sec = round(time.monotonic() - started, 2)
++        level = logging.INFO if result.ok else logging.WARNING
++        log.log(level, "backup (%s): %s %s", reason,
++                "ok" if result.ok else "skipped" if result.skipped else "FAILED",
++                result.snapshot or result.detail)
++        try:
++            write_json_atomic(cfg.home / RESULT_FILE, asdict(result))
++        except OSError as e:
++            log.warning("could not record the backup result: %s", e)
++
++
++def last_result(cfg: Config) -> dict | None:
++    return read_json(cfg.home / RESULT_FILE)
++
++
++def main() -> None:
++    """Entry point for the kerfur-backup timer."""
++    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
++    result = run(load(), reason="timer")
++    sys.exit(0 if result.ok or result.skipped else 1)
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/kerfur_core/cli.py b/kerfur_core/cli.py
+new file mode 100644
+index 0000000..de1d35f
+--- /dev/null
++++ b/kerfur_core/cli.py
+@@ -0,0 +1,140 @@
++"""kerfurshutdown: shut Kerfur's core down in a controlled way.
++
++    kerfurshutdown             run the shutdown sequence, then power the host off
++    kerfurshutdown --reboot    run the sequence, then reboot the host
++    kerfurshutdown --service   run the sequence and stop only the core service
++
++Run it on the core itself. It asks the service to shut down, prints each
++step as it completes, shows the backup result, and only then touches the
++host. If the service is not running there is nothing to save, and a halt
++or reboot goes ahead anyway.
++
++After a halt the board stays powered until you cut power; it boots again
++when power returns.
++"""
++
++from __future__ import annotations
++
++import argparse
++import json
++import os
++import subprocess
++import sys
++import time
++import urllib.error
++import urllib.request
++
++from .config import kerfur_home, load
++from .state import MARKER_FILE, read_json
++
++POLL_SEC = 0.5
++
++
++def _http(method: str, url: str, body: dict | None = None, timeout: float = 5.0) -> dict:
++    data = json.dumps(body).encode() if body is not None else None
++    req = urllib.request.Request(url, data=data, method=method,
++                                 headers={"Content-Type": "application/json"})
++    with urllib.request.urlopen(req, timeout=timeout) as resp:
++        return json.loads(resp.read().decode() or "{}")
++
++
++def _print_steps(steps: list, shown: int) -> int:
++    for entry in steps[shown:]:
++        mark = "ok  " if entry.get("ok") else "FAIL"
++        print(f"  [{mark}] {entry.get('name', '?'):<9} {entry.get('detail', '')}"
++              f"  ({entry.get('sec', 0)} s)")
++    return len(steps)
++
++
++def _host_action(action: str) -> int:
++    """systemctl poweroff / reboot, with sudo if plain systemctl is refused."""
++    print(f"host: systemctl {action}")
++    rc = subprocess.run(["systemctl", action]).returncode
++    if rc != 0 and os.geteuid() != 0:
++        rc = subprocess.run(["sudo", "systemctl", action]).returncode
++    if rc != 0:
++        print(f"could not {action} the host (exit {rc}); "
++              f"run 'sudo systemctl {action}' yourself", file=sys.stderr)
++    return rc
++
++
++def main(argv: list[str] | None = None) -> int:
++    ap = argparse.ArgumentParser(
++        prog="kerfurshutdown",
++        description="Controlled shutdown of Kerfur's core. Default: full power-off.")
++    mode = ap.add_mutually_exclusive_group()
++    mode.add_argument("--service", action="store_const", const="service", dest="mode",
++                      help="stop the core service only; the host stays up")
++    mode.add_argument("--reboot", action="store_const", const="reboot", dest="mode",
++                      help="reboot the host afterwards")
++    mode.add_argument("--halt", action="store_const", const="halt", dest="mode",
++                      help="power the host off afterwards (the default)")
++    ap.add_argument("--url", default="",
++                    help="the core's address (default http://127.0.0.1:<port>)")
++    args = ap.parse_args(argv)
++    mode_name = args.mode or "halt"
++
++    cfg = load()
++    base = (args.url or f"http://127.0.0.1:{cfg.port}").rstrip("/")
++    # Everything the sequence may take, plus slack for the process to exit.
++    limit = (cfg.shutdown_deadline_sec + cfg.backup_timeout_sec
++             + cfg.llm_timeout_sec + 15.0)
++
++    running = True
++    try:
++        reply = _http("POST", base + "/shutdown",
++                      {"mode": mode_name, "reason": "kerfurshutdown"})
++    except urllib.error.HTTPError as e:
++        print(f"the core refused: HTTP {e.code} {e.read().decode(errors='replace')}",
++              file=sys.stderr)
++        return 1
++    except (urllib.error.URLError, OSError) as e:
++        running = False
++        print(f"core not reachable at {base} ({getattr(e, 'reason', e)}); nothing to save")
++
++    if running:
++        if reply.get("accepted"):
++            print(f"shutdown started (mode: {reply.get('mode')})")
++        else:
++            print(f"a shutdown is already in progress (mode: {reply.get('mode')})")
++        shown = 0
++        started = time.monotonic()
++        while time.monotonic() - started < limit:
++            time.sleep(POLL_SEC)
++            try:
++                report = _http("GET", base + "/status", timeout=2.0).get("shutdown") or {}
++            except (urllib.error.URLError, OSError, ValueError):
++                break  # the service is gone: the sequence has finished
++            shown = _print_steps(report.get("steps", []), shown)
++        else:
++            print(f"the core is still up after {limit:.0f} s; not touching the host",
++                  file=sys.stderr)
++            return 1
++
++        # The marker has the full list, including steps that finished
++        # between the last poll and the exit.
++        marker = read_json(kerfur_home() / MARKER_FILE)
++        if marker is None:
++            print("no clean-shutdown marker was written", file=sys.stderr)
++        else:
++            _print_steps(marker.get("steps", []), shown)
++            b = marker.get("backup") or {}
++            if b.get("ok"):
++                print(f"backup: ok, snapshot {b.get('snapshot')}")
++            elif b.get("skipped"):
++                print(f"backup: skipped ({b.get('detail')})")
++            else:
++                print(f"backup: FAILED ({b.get('detail', 'no result')})")
++        print("core stopped")
++    elif mode_name == "service":
++        return 1
++
++    if mode_name == "halt":
++        return _host_action("poweroff")
++    if mode_name == "reboot":
++        return _host_action("reboot")
++    return 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+diff --git a/kerfur_core/config.py b/kerfur_core/config.py
+index de83a89..d6c7f61 100644
+--- a/kerfur_core/config.py
++++ b/kerfur_core/config.py
+@@ -7,6 +7,8 @@ her to other hardware is copying that directory and starting the service.
+       core.toml          this file's settings (optional)
+       secrets.env        LITELLM_MASTER_KEY=...
+       memory.db          SQLite store
++      state.json         affect between runs (written by the service)
++      shutdown.json      clean-shutdown marker (written by the service)
+       persona/
+         identity.md
+         voice.md
+@@ -56,6 +58,18 @@ class Config:
+     # --- input limits ---
+     max_address_chars: int = 500     # cap on what a text box can push into the prompt
+ 
++    # --- persistence and shutdown ---
++    state_persist_sec: float = 30.0      # how often affect is written to state.json
++    shutdown_deadline_sec: float = 30.0  # budget for everything before the backup
++    shutdown_inflight_sec: float = 10.0  # how long a reply in progress may finish
++    shutdown_local_only: bool = True     # POST /shutdown only from this machine
++
++    # --- backup ---
++    backup_target: str = ""              # rsync destination, e.g. "roo@192.168.88.20:kerfur-backups"
++    backup_ssh_key: str = ""             # private key for that login; empty = ssh's default
++    backup_timeout_sec: float = 60.0     # whole backup, staging included
++    backup_include_secrets: bool = False # copy secrets.env too
++
+ 
+ _PATH_FIELDS = {"home", "persona_dir", "memory_db_path", "secrets_file"}
+ 
+diff --git a/kerfur_core/server.py b/kerfur_core/server.py
+index ed0aa14..1fdd8ac 100644
+--- a/kerfur_core/server.py
++++ b/kerfur_core/server.py
+@@ -24,10 +24,15 @@ Kerferface hub already carries, so the existing talk page works unchanged.
+     {"type": "quiet", "reason": "..."}
+         To the sender only: she was woken but could not answer.
+     {"type": "state", "pleasure": 0.0, "arousal": 0.0, "dominance": 0.0,
+-     "mode": "default", "ts": 0.0}
++     "mode": "default", "wake_state": "awake", "ts": 0.0}
+         At tick rate, only to peripherals that asked for it in hello.
++        wake_state is "awake" or "shutting_down".
+ 
+ Unknown message types are ignored in both directions.
++
++Shutdown: POST /shutdown {"mode": "service|reboot|halt"} or SIGTERM starts
++the sequence in shutdown.py. Peripherals get a last state and then
++{"type": "quiet", "reason": "shutdown"} before their sockets close.
+ """
+ 
+ from __future__ import annotations
+@@ -41,20 +46,22 @@ from contextlib import asynccontextmanager, suppress
+ from dataclasses import dataclass, field
+ from pathlib import Path
+ 
+-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+-from fastapi.responses import FileResponse
++from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
++from fastapi.responses import FileResponse, JSONResponse
+ 
+-from . import __version__
++from . import __version__, backup, shutdown
+ from .affect import AffectEngine
+ from .config import Config, load
+ from .consciousness import Consciousness
+ from .context import ContextAssembler
+ from .gateway import Gateway
++from .state import MARKER_FILE, STATE_FILE, write_json_atomic
+ from .store import MemoryStore
+ 
+ log = logging.getLogger("kerfur.server")
+ 
+ STATIC_DIR = Path(__file__).parent / "static"
++LOOPBACK = {"127.0.0.1", "::1"}
+ 
+ 
+ @dataclass
+@@ -102,6 +109,19 @@ class Core:
+         self.last_tick_ts: float | None = None
+         self.wakes = 0
+ 
++        # Persistence and shutdown.
++        self.state_path = cfg.home / STATE_FILE
++        self.marker_path = cfg.home / MARKER_FILE
++        self.wake_state = "awake"              # or "shutting_down"
++        self.wake_tasks: set[asyncio.Task] = set()
++        self.heartbeat_task: asyncio.Task | None = None
++        self.shutdown_task: asyncio.Task | None = None
++        self.shutdown_report: dict | None = None
++        self.shutdown_done = False
++        self.on_exit = None                    # called when the sequence is done
++        self.loop: asyncio.AbstractEventLoop | None = None
++        self.last_stop = shutdown.recover(self)
++
+     # ------------------------------------------------------------------
+     # Outbound
+     # ------------------------------------------------------------------
+@@ -132,6 +152,7 @@ class Core:
+         period = 1.0 / self.cfg.tick_rate_hz
+         last = time.monotonic()
+         next_reload = last + self.cfg.core_reload_sec
++        next_persist = last + self.cfg.state_persist_sec
+         while True:
+             await asyncio.sleep(period)
+             now = time.monotonic()
+@@ -139,7 +160,8 @@ class Core:
+             last = now
+             self.last_tick_ts = time.time()
+ 
+-            state = {"type": "state", **self.affect.snapshot(), "ts": self.last_tick_ts}
++            state = {"type": "state", **self.affect.snapshot(),
++                     "wake_state": self.wake_state, "ts": self.last_tick_ts}
+             await self.broadcast(state, only_state_subscribers=True)
+ 
+             if now >= next_reload:
+@@ -149,6 +171,14 @@ class Core:
+                 except Exception as e:  # never let a reload kill the heartbeat
+                     log.error("core reload failed: %s", e)
+ 
++            if now >= next_persist:
++                # An unclean stop loses at most this much affect.
++                next_persist = now + self.cfg.state_persist_sec
++                try:
++                    shutdown.persist_affect(self)
++                except OSError as e:
++                    log.error("affect persist failed: %s", e)
++
+     # ------------------------------------------------------------------
+     # Inbound
+     # ------------------------------------------------------------------
+@@ -162,6 +192,13 @@ class Core:
+             return
+         kind = msg.get("type")
+ 
++        if self.wake_state != "awake":
++            # Shutting down: nothing new is taken in. Someone still talking
++            # to her is told why she does not answer.
++            if kind in ("address", "wake"):
++                await self._send(p, {"type": "quiet", "reason": "shutdown"})
++            return
++
+         if kind == "hello":
+             p.id = str(msg.get("id") or p.id)[:64]
+             p.kind = str(msg.get("kind") or p.kind)[:32]
+@@ -199,9 +236,19 @@ class Core:
+         # Anything else is ignored.
+ 
+     async def _wake(self, p: Peripheral, trigger_type: str, content: str, source: str) -> None:
+-        async with self.wake_lock:
+-            self.wakes += 1
+-            lucid = await self.consciousness.wake(trigger_type, content, source)
++        if self.wake_state != "awake":
++            await self._send(p, {"type": "quiet", "reason": "shutdown"})
++            return
++        # Registered before the first await, so the shutdown sequence sees
++        # every wake that got past the check above.
++        task = asyncio.current_task()
++        self.wake_tasks.add(task)
++        try:
++            async with self.wake_lock:
++                self.wakes += 1
++                lucid = await self.consciousness.wake(trigger_type, content, source)
++        finally:
++            self.wake_tasks.discard(task)
+         if lucid is None:
+             await self._send(p, {
+                 "type": "quiet",
+@@ -219,6 +266,53 @@ class Core:
+             "dominance": lucid.dominance,
+         })
+ 
++    # ------------------------------------------------------------------
++    # Shutdown
++    # ------------------------------------------------------------------
++
++    def request_shutdown(self, mode: str = "service", reason: str = "") -> bool:
++        """Start the shutdown sequence. Returns False if it is already
++        running; the first request's mode stands.
++
++        This is the single entry point: POST /shutdown, SIGTERM and (later)
++        her own shutdown tool all call it. Must run on the event loop.
++        """
++        if self.shutdown_report is not None:
++            return False
++        self.wake_state = "shutting_down"
++        self.shutdown_report = {
++            "mode": mode if mode in shutdown.MODES else "service",
++            "reason": reason[:120],
++            "requested_ts": time.time(),
++            "phase": "admit",
++            "steps": [],
++            "backup": None,
++        }
++        self.shutdown_task = asyncio.create_task(shutdown.run(self))
++        return True
++
++    def finalize(self) -> None:
++        """Last resort for an exit that did not go through the sequence
++        (the lifespan ending on its own): keep her state, close the store,
++        leave a clean marker. No peripherals are told and no backup runs."""
++        if self.shutdown_done:
++            return
++        self.shutdown_done = True
++        for name, action in (
++            ("persist", lambda: shutdown.persist_affect(self)),
++            ("checkpoint", self.store.checkpoint),
++            ("close", self.store.close),
++            ("marker", lambda: write_json_atomic(self.marker_path, {
++                "clean": True, "ts": time.time(), "version": __version__,
++                "mode": "service", "reason": "lifespan ended",
++                "steps": [], "backup": None,
++            })),
++        ):
++            try:
++                action()
++            except Exception as e:
++                log.error("finalize %s failed: %s", name, e)
++
+     # ------------------------------------------------------------------
+     # Status
+     # ------------------------------------------------------------------
+@@ -229,6 +323,7 @@ class Core:
+             "version": __version__,
+             "uptime_sec": round(now - self.started_ts, 1),
+             "affect": self.affect.snapshot(),
++            "wake_state": self.wake_state,
+             "last_nudge_reason": self.affect.last_reason,
+             "heartbeat": {
+                 "rate_hz": self.cfg.tick_rate_hz,
+@@ -245,25 +340,37 @@ class Core:
+             "memory": {"ok": self.store.ok, "path": str(self.store.path),
+                        "error": self.store.error, **self.store.counts()},
+             "slots": self.context.status(),
++            "last_stop": self.last_stop,
++            "shutdown": self.shutdown_report,
++            "backup": {"target": self.cfg.backup_target,
++                       "last": backup.last_result(self.cfg)},
+         }
+ 
+ 
+-def create_app(cfg: Config | None = None, gateway=None) -> FastAPI:
++def create_app(cfg: Config | None = None, gateway=None, on_exit=None) -> FastAPI:
++    """on_exit is called once the shutdown sequence has finished; main()
++    passes the function that stops the server."""
+     cfg = cfg or load()
+ 
+     @asynccontextmanager
+     async def lifespan(app: FastAPI):
+         core = Core(cfg, gateway=gateway)
+         app.state.core = core
+-        task = asyncio.create_task(core.heartbeat())
++        core.loop = asyncio.get_running_loop()
++        core.on_exit = on_exit
++        core.heartbeat_task = asyncio.create_task(core.heartbeat())
+         log.info("kerfur-core %s up on %s:%s", __version__, cfg.host, cfg.port)
+         try:
+             yield
+         finally:
+-            task.cancel()
++            # Normally the shutdown sequence has already done all of this.
++            if core.shutdown_task is not None:
++                with suppress(asyncio.CancelledError, Exception):
++                    await core.shutdown_task
++            core.heartbeat_task.cancel()
+             with suppress(asyncio.CancelledError):
+-                await task
+-            core.store.close()
++                await core.heartbeat_task
++            core.finalize()
+ 
+     app = FastAPI(title="kerfur-core", version=__version__, lifespan=lifespan)
+ 
+@@ -271,6 +378,26 @@ def create_app(cfg: Config | None = None, gateway=None) -> FastAPI:
+     def status():
+         return app.state.core.status()
+ 
++    @app.post("/shutdown")
++    async def request_shutdown(request: Request):
++        core: Core = app.state.core
++        client = request.client.host if request.client else ""
++        if cfg.shutdown_local_only and client not in LOOPBACK:
++            return JSONResponse({"accepted": False, "error": "local requests only"},
++                                status_code=403)
++        try:
++            body = await request.json()
++        except Exception:
++            body = {}
++        mode = body.get("mode", "service") if isinstance(body, dict) else "service"
++        if mode not in shutdown.MODES:
++            return JSONResponse({"accepted": False, "error": f"unknown mode '{mode}'"},
++                                status_code=400)
++        reason = str(body.get("reason") or f"request from {client}") if isinstance(body, dict) else ""
++        started = core.request_shutdown(mode, reason)
++        return JSONResponse({"accepted": started, "mode": core.shutdown_report["mode"]},
++                            status_code=202)
++
+     @app.get("/")
+     @app.get("/talk")
+     def talk():
+@@ -292,7 +419,8 @@ def create_app(cfg: Config | None = None, gateway=None) -> FastAPI:
+                 t = asyncio.create_task(core.on_message(p, raw))
+                 pending.add(t)
+                 t.add_done_callback(pending.discard)
+-        except WebSocketDisconnect:
++        except (WebSocketDisconnect, RuntimeError):
++            # RuntimeError: the shutdown sequence closed this socket.
+             pass
+         finally:
+             core.peripherals.pop(websocket, None)
+@@ -307,7 +435,30 @@ def main() -> None:
+     logging.basicConfig(level=logging.INFO,
+                         format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+     cfg = load()
+-    uvicorn.run(create_app(cfg), host=cfg.host, port=cfg.port, log_level="info")
++    server: uvicorn.Server | None = None
++
++    def stop_server() -> None:
++        if server is not None:
++            server.should_exit = True
++
++    app = create_app(cfg, on_exit=stop_server)
++
++    class CoreServer(uvicorn.Server):
++        """uvicorn would close every socket on SIGTERM before our code ran.
++        The first signal starts the shutdown sequence instead, and the
++        sequence stops the server when it is done. A second signal is
++        uvicorn's own immediate exit."""
++
++        def handle_exit(self, sig, frame):
++            core = getattr(app.state, "core", None)
++            if core is None or core.shutdown_report is not None:
++                super().handle_exit(sig, frame)
++                return
++            core.loop.call_soon_threadsafe(
++                core.request_shutdown, "service", f"signal {sig}")
++
++    server = CoreServer(uvicorn.Config(app, host=cfg.host, port=cfg.port, log_level="info"))
++    server.run()
+ 
+ 
+ if __name__ == "__main__":
+diff --git a/kerfur_core/shutdown.py b/kerfur_core/shutdown.py
+new file mode 100644
+index 0000000..dcd00f1
+--- /dev/null
++++ b/kerfur_core/shutdown.py
+@@ -0,0 +1,223 @@
++"""Controlled shutdown, and its counterpart at start-up.
++
++The sequence (charter section 4). Every step is fail-soft: a step that
++fails or runs out of time is recorded and the next one still runs.
++
++  1. admit     stop taking new wakes (wake_state = shutting_down)
++  2. notify    final state + quiet{reason: shutdown} to every peripheral
++  3. drain     let a reply in progress finish, then cancel it
++  4. persist   stop the heartbeat, write affect to state.json
++  5. database  checkpoint the WAL and close the store
++  6. marker    write shutdown.json (clean = true), close the sockets
++  7. backup    copy her home to the backup target, with a timeout
++  8. exit      rewrite the marker with the backup result, stop the server
++
++Steps 1 to 6 share shutdown_deadline_sec. The backup has its own timeout.
++There are no model calls anywhere in here.
++
++Not built yet, so not in the sequence: writing a pending memory buffer and
++marking background jobs interrupted. Neither exists in the core today.
++
++Halting or rebooting the host is not done here. The service has no rights
++to do that; the kerfurshutdown command does it after this has finished.
++"""
++
++from __future__ import annotations
++
++import asyncio
++import logging
++import time
++from contextlib import suppress
++from dataclasses import asdict
++
++from . import __version__, backup
++from .state import read_json, remove, write_json_atomic
++
++log = logging.getLogger("kerfur.shutdown")
++
++MODES = ("service", "reboot", "halt")
++NOTIFY_LIMIT_SEC = 2.0
++CLOSE_LIMIT_SEC = 2.0
++
++
++# ----------------------------------------------------------------------
++# Start-up
++# ----------------------------------------------------------------------
++
++def recover(core) -> dict:
++    """Run once at start: decide how the last run ended, restore affect.
++
++    Returns what goes into /status as "last_stop".
++    """
++    had_state = core.state_path.exists()
++    state = read_json(core.state_path)
++    marker = read_json(core.marker_path)
++    now = time.time()
++
++    if not had_state and marker is None:
++        info = {"kind": "first_start"}
++    elif marker is not None and marker.get("clean") is True:
++        info = {"kind": "clean", "ts": marker.get("ts"), "mode": marker.get("mode"),
++                "backup": marker.get("backup")}
++    else:
++        # She was running and there is no clean marker: power cut or crash.
++        info = {"kind": "unclean", "quick_check": core.store.quick_check()}
++        log.warning("last stop was not clean; database quick_check: %s",
++                    info["quick_check"])
++
++    if state is not None:
++        ts = state.get("ts")
++        elapsed = now - ts if isinstance(ts, (int, float)) else 0.0
++        if elapsed < 0.0:
++            # The clock went backwards (no RTC, NTP not in yet). Do not
++            # guess how long she was off.
++            log.warning("state.json is %.0f s in the future; restoring without decay",
++                        -elapsed)
++            elapsed = 0.0
++        core.affect.restore(state, elapsed)
++        info["off_sec"] = round(elapsed, 1)
++
++    # From here until the next clean shutdown, a missing marker is the truth.
++    remove(core.marker_path)
++    log.info("start-up: last stop %s", info["kind"])
++    return info
++
++
++def persist_affect(core) -> None:
++    write_json_atomic(core.state_path, {**core.affect.snapshot(), "ts": time.time()})
++
++
++# ----------------------------------------------------------------------
++# Shutdown
++# ----------------------------------------------------------------------
++
++def _marker(core) -> dict:
++    r = core.shutdown_report
++    return {
++        "clean": True,
++        "ts": time.time(),
++        "version": __version__,
++        "mode": r["mode"],
++        "reason": r["reason"],
++        "steps": r["steps"],
++        "backup": r["backup"],
++    }
++
++
++async def _notify(core) -> str:
++    state = {"type": "state", **core.affect.snapshot(),
++             "wake_state": core.wake_state, "ts": time.time()}
++    await core.broadcast(state, only_state_subscribers=True)
++    n = len(core.peripherals)
++    await core.broadcast({"type": "quiet", "reason": "shutdown"})
++    return f"{n} peripheral(s) told"
++
++
++async def _drain(core, limit: float) -> str:
++    tasks = [t for t in core.wake_tasks if not t.done()]
++    if not tasks:
++        return "nothing in progress"
++    done, pending = await asyncio.wait(tasks, timeout=limit)
++    for t in pending:
++        t.cancel()
++    if pending:
++        await asyncio.wait(pending, timeout=1.0)
++    return f"{len(done)} finished, {len(pending)} cancelled"
++
++
++async def _persist(core) -> str:
++    task = core.heartbeat_task
++    if task is not None and not task.done():
++        task.cancel()
++        with suppress(asyncio.CancelledError):
++            await task
++    persist_affect(core)
++    return "state.json written"
++
++
++async def _database(core) -> str:
++    try:
++        core.store.checkpoint()
++    finally:
++        core.store.close()
++    return "checkpointed and closed"
++
++
++async def _marker_and_sockets(core) -> str:
++    write_json_atomic(core.marker_path, _marker(core))
++    peripherals = list(core.peripherals.values())
++    core.peripherals.clear()
++
++    async def close(p):
++        with suppress(Exception):
++            await p.ws.close(code=1001, reason="shutdown")
++
++    if peripherals:
++        await asyncio.wait_for(asyncio.gather(*(close(p) for p in peripherals)),
++                               CLOSE_LIMIT_SEC)
++    return f"marker written, {len(peripherals)} socket(s) closed"
++
++
++async def run(core, with_backup: bool = True) -> None:
++    """The whole sequence. Started once, by Core.request_shutdown."""
++    cfg = core.cfg
++    report = core.shutdown_report
++    loop = asyncio.get_running_loop()
++    deadline = loop.time() + cfg.shutdown_deadline_sec
++
++    async def step(name: str, make, limit: float) -> None:
++        budget = max(0.1, min(limit, deadline - loop.time()))
++        t0 = loop.time()
++        entry = {"name": name, "ok": False, "detail": ""}
++        report["phase"] = name
++        try:
++            entry["detail"] = await asyncio.wait_for(make(), budget)
++            entry["ok"] = True
++        except asyncio.TimeoutError:
++            entry["detail"] = f"timed out after {budget:.1f} s"
++        except Exception as e:
++            entry["detail"] = f"{type(e).__name__}: {e}"
++        entry["sec"] = round(loop.time() - t0, 2)
++        report["steps"].append(entry)
++        log.log(logging.INFO if entry["ok"] else logging.ERROR,
++                "shutdown step %s: %s", name, entry["detail"])
++
++    log.info("shutdown requested: mode=%s reason=%s", report["mode"], report["reason"])
++    report["steps"].append({"name": "admit", "ok": True, "sec": 0.0,
++                            "detail": "new wakes refused"})
++    await step("notify", lambda: _notify(core), NOTIFY_LIMIT_SEC)
++    # The drain step cancels what is left at its own limit; the extra 2 s
++    # only keeps the outer timeout from cutting that cleanup short.
++    await step("drain", lambda: _drain(core, cfg.shutdown_inflight_sec),
++               cfg.shutdown_inflight_sec + 2.0)
++    await step("persist", lambda: _persist(core), 5.0)
++    await step("database", lambda: _database(core), 5.0)
++    await step("marker", lambda: _marker_and_sockets(core), CLOSE_LIMIT_SEC + 1.0)
++
++    if with_backup:
++        report["phase"] = "backup"
++        try:
++            # The backup enforces backup_timeout_sec itself; the margin is
++            # for the thread hand-off.
++            result = await asyncio.wait_for(
++                asyncio.to_thread(backup.run, cfg, "shutdown"),
++                cfg.backup_timeout_sec + 5.0,
++            )
++            report["backup"] = asdict(result)
++        except Exception as e:
++            report["backup"] = {"ok": False, "skipped": False,
++                                "detail": f"{type(e).__name__}: {e}"}
++        b = report["backup"]
++        report["steps"].append({
++            "name": "backup", "ok": bool(b.get("ok")), "sec": b.get("sec", 0.0),
++            "detail": b.get("snapshot") or b.get("detail", ""),
++        })
++        # Same marker, now with the backup's outcome in it.
++        with suppress(OSError):
++            write_json_atomic(core.marker_path, _marker(core))
++
++    report["phase"] = "done"
++    core.shutdown_done = True
++    log.info("shutdown sequence finished")
++    if core.on_exit is not None:
++        core.on_exit()
+diff --git a/kerfur_core/state.py b/kerfur_core/state.py
+new file mode 100644
+index 0000000..b715889
+--- /dev/null
++++ b/kerfur_core/state.py
+@@ -0,0 +1,68 @@
++"""Small on-disk state next to the memory store: her affect between runs,
++and the marker that says the last stop was a clean one.
++
++    ~/.kerfur/
++      state.json       PAD, mode and a timestamp. Rewritten every
++                       state_persist_sec while running and once at shutdown.
++      shutdown.json    Written at the end of a controlled shutdown, removed
++                       on the next start. State present but marker missing
++                       means the last stop was not clean.
++
++Writes are atomic: a power cut leaves the old file or the new one, never half.
++"""
++
++from __future__ import annotations
++
++import json
++import logging
++import os
++from pathlib import Path
++
++log = logging.getLogger("kerfur.state")
++
++STATE_FILE = "state.json"
++MARKER_FILE = "shutdown.json"
++
++
++def write_json_atomic(path: Path, data: dict) -> None:
++    path = Path(path)
++    path.parent.mkdir(parents=True, exist_ok=True)
++    tmp = path.with_name(path.name + ".tmp")
++    with open(tmp, "w", encoding="utf-8") as f:
++        json.dump(data, f, indent=1)
++        f.flush()
++        os.fsync(f.fileno())
++    os.replace(tmp, path)
++    # The rename itself is only durable once the directory is synced.
++    try:
++        fd = os.open(path.parent, os.O_RDONLY)
++    except OSError:
++        return
++    try:
++        os.fsync(fd)
++    except OSError:
++        pass
++    finally:
++        os.close(fd)
++
++
++def read_json(path: Path) -> dict | None:
++    """The file's contents, or None if it is missing or unreadable."""
++    try:
++        with open(path, encoding="utf-8") as f:
++            data = json.load(f)
++    except FileNotFoundError:
++        return None
++    except (OSError, ValueError) as e:
++        log.warning("%s unreadable: %s", path, e)
++        return None
++    return data if isinstance(data, dict) else None
++
++
++def remove(path: Path) -> None:
++    try:
++        os.remove(path)
++    except FileNotFoundError:
++        pass
++    except OSError as e:
++        log.warning("could not remove %s: %s", path, e)
+diff --git a/kerfur_core/store.py b/kerfur_core/store.py
+index 551bf67..94542c5 100644
+--- a/kerfur_core/store.py
++++ b/kerfur_core/store.py
+@@ -84,6 +84,22 @@ class MemoryStore:
+             return {"total": 0, "core": 0}
+         return {"total": total, "core": core}
+ 
++    def quick_check(self) -> str:
++        """SQLite's own integrity check. "ok" when the file is sound."""
++        if self.db is None:
++            return "store not open"
++        try:
++            rows = self.db.execute("PRAGMA quick_check").fetchall()
++        except sqlite3.Error as e:
++            return f"check failed: {e}"
++        return "; ".join(str(r[0]) for r in rows) or "ok"
++
++    def checkpoint(self) -> None:
++        """Fold the WAL back into the main file, so memory.db is complete
++        on its own. Raises on failure; the caller decides what that means."""
++        if self.db is not None:
++            self.db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
++
+     def close(self) -> None:
+         if self.db is not None:
+             self.db.close()
+diff --git a/pyproject.toml b/pyproject.toml
+index cbdb0f4..0d47f05 100644
+--- a/pyproject.toml
++++ b/pyproject.toml
+@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
+ 
+ [project]
+ name = "kerfur-core"
+-version = "0.1.0"
++version = "0.2.0"
+ description = "Kerfur's mind as a standalone service: affect, memory, context and consciousness. No ROS."
+ readme = "README.md"
+ requires-python = ">=3.11"
+@@ -19,6 +19,8 @@ dev = ["pytest>=8", "httpx>=0.27"]
+ 
+ [project.scripts]
+ kerfur-core = "kerfur_core.server:main"
++kerfurshutdown = "kerfur_core.cli:main"
++kerfur-backup = "kerfur_core.backup:main"
+ 
+ [tool.setuptools]
+ packages = ["kerfur_core"]
+diff --git a/systemd/kerfur-backup.service b/systemd/kerfur-backup.service
+new file mode 100644
+index 0000000..4217e63
+--- /dev/null
++++ b/systemd/kerfur-backup.service
+@@ -0,0 +1,14 @@
++# Scheduled backup of ~/.kerfur to backup_target. Adjust User and the venv
++# path to match kerfur-core.service, then:
++#   sudo cp systemd/kerfur-backup.service systemd/kerfur-backup.timer /etc/systemd/system/
++#   sudo systemctl daemon-reload && sudo systemctl enable --now kerfur-backup.timer
++[Unit]
++Description=Kerfur core backup
++After=network-online.target
++Wants=network-online.target
++
++[Service]
++Type=oneshot
++User=roo
++Environment=KERFUR_HOME=/home/roo/.kerfur
++ExecStart=/home/roo/kerfur-core/.venv/bin/kerfur-backup
+diff --git a/systemd/kerfur-backup.timer b/systemd/kerfur-backup.timer
+new file mode 100644
+index 0000000..6cf0991
+--- /dev/null
++++ b/systemd/kerfur-backup.timer
+@@ -0,0 +1,10 @@
++[Unit]
++Description=Kerfur core backup, daily
++
++[Timer]
++OnCalendar=*-*-* 04:00:00
++# Run at the next start if the box was off at 04:00.
++Persistent=true
++
++[Install]
++WantedBy=timers.target
+diff --git a/systemd/kerfur-core.service b/systemd/kerfur-core.service
+index 5f8d885..00f8b3e 100644
+--- a/systemd/kerfur-core.service
++++ b/systemd/kerfur-core.service
+@@ -5,6 +5,9 @@
+ Description=Kerfur core (mind service)
+ After=network-online.target
+ Wants=network-online.target
++# If LiteLLM runs as a unit on this box, name it here so it is stopped after
++# the core. The shutdown sequence itself makes no model calls.
++# After=litellm.service
+ 
+ [Service]
+ User=roo
+@@ -12,6 +15,10 @@ Environment=KERFUR_HOME=/home/roo/.kerfur
+ ExecStart=/home/roo/kerfur-core/.venv/bin/kerfur-core
+ Restart=on-failure
+ RestartSec=3
++# SIGTERM starts the shutdown sequence. Give it room before systemd kills
++# the process: shutdown_deadline_sec (30) + backup_timeout_sec (60) + slack.
++# A clean exit is status 0, which Restart=on-failure does not restart.
++TimeoutStopSec=120
+ 
+ [Install]
+ WantedBy=multi-user.target
+diff --git a/tests/test_backup.py b/tests/test_backup.py
+new file mode 100644
+index 0000000..c86ef9d
+--- /dev/null
++++ b/tests/test_backup.py
+@@ -0,0 +1,170 @@
++import shutil
++import sqlite3
++import subprocess
++import time
++from pathlib import Path
++from types import SimpleNamespace
++
++import pytest
++from fastapi.testclient import TestClient
++
++from kerfur_core import backup
++from kerfur_core.server import create_app
++from kerfur_core.state import MARKER_FILE, read_json
++
++from conftest import FakeGateway, insert_memory
++from test_shutdown import wait_done
++
++
++class FakeRsync:
++    """Stands in for subprocess.run. Copies source to destination the way
++    rsync -a would for a local target, and records the command."""
++
++    def __init__(self, returncode=0, stderr="", raises=None):
++        self.returncode, self.stderr, self.raises = returncode, stderr, raises
++        self.calls = []
++
++    def __call__(self, cmd, **kwargs):
++        self.calls.append((cmd, kwargs))
++        if self.raises:
++            raise self.raises
++        if self.returncode == 0:
++            src, dst = cmd[-2], cmd[-1]
++            if ":" not in dst:
++                shutil.copytree(src, dst)
++        return SimpleNamespace(returncode=self.returncode, stdout="", stderr=self.stderr)
++
++
++@pytest.fixture
++def bcfg(cfg, tmp_path_factory):
++    cfg.backup_target = str(tmp_path_factory.mktemp("target"))
++    (cfg.home / "secrets.env").write_text("LITELLM_MASTER_KEY=sk-test\n")
++    (cfg.home / "core.toml").write_text("port = 8500\n")
++    return cfg
++
++
++def test_snapshot_holds_her_home_with_a_consistent_database(bcfg):
++    insert_memory(bcfg.memory_db_path, "Rain built her")
++    # Leave a live WAL connection open, as the running service does.
++    live = sqlite3.connect(str(bcfg.memory_db_path))
++    live.execute("PRAGMA journal_mode=WAL")
++    live.execute("INSERT INTO memory (ts, kind, text, salience, tier, last_seen) "
++                 "VALUES (1, 'fact', 'only in the WAL', 0.5, 1, 1)")
++    live.commit()
++
++    rsync = FakeRsync()
++    result = backup.run(bcfg, reason="timer", runner=rsync)
++    live.close()
++
++    assert result.ok and not result.skipped and result.detail == "ok"
++    snap = Path(bcfg.backup_target) / result.snapshot
++    assert sorted(p.name for p in snap.iterdir()) == ["core.toml", "memory.db", "persona"]
++    assert (snap / "persona" / "identity.md").exists()
++    db = sqlite3.connect(str(snap / "memory.db"))
++    texts = {r[0] for r in db.execute("SELECT text FROM memory")}
++    db.close()
++    assert texts == {"Rain built her", "only in the WAL"}
++    # Staging is cleaned up; the result and the snapshot name are recorded.
++    assert not (bcfg.home / backup.STAGING_DIR).exists()
++    assert (bcfg.home / backup.LAST_FILE).read_text().strip() == result.snapshot
++    assert backup.last_result(bcfg)["snapshot"] == result.snapshot
++
++
++def test_secrets_are_left_out_unless_asked_for(bcfg):
++    r1 = backup.run(bcfg, runner=FakeRsync())
++    assert not (Path(bcfg.backup_target) / r1.snapshot / "secrets.env").exists()
++    time.sleep(1.1)                           # snapshot names are per second
++    bcfg.backup_include_secrets = True
++    r2 = backup.run(bcfg, runner=FakeRsync())
++    assert (Path(bcfg.backup_target) / r2.snapshot / "secrets.env").exists()
++
++
++def test_rsync_command_for_a_remote_target(bcfg):
++    bcfg.backup_target = "roo@192.168.88.20:kerfur-backups/"
++    bcfg.backup_ssh_key = "~/.ssh/kerfur_backup"
++    (bcfg.home / backup.LAST_FILE).write_text("20261225-040000\n")
++    rsync = FakeRsync()
++    result = backup.run(bcfg, runner=rsync)
++    cmd, kwargs = rsync.calls[0]
++    assert result.ok
++    assert cmd[:2] == ["rsync", "-a"]
++    ssh = cmd[cmd.index("-e") + 1]
++    assert "BatchMode=yes" in ssh and "ConnectTimeout=5" in ssh
++    assert ssh.endswith(f"-i {Path('~/.ssh/kerfur_backup').expanduser()}")
++    assert "--link-dest=../20261225-040000" in cmd
++    assert cmd[-2] == f"{bcfg.home / backup.STAGING_DIR}/"
++    assert cmd[-1] == f"roo@192.168.88.20:kerfur-backups/{result.snapshot}/"
++    assert 0 < kwargs["timeout"] <= bcfg.backup_timeout_sec
++
++
++def test_a_tampered_last_file_cannot_point_link_dest_elsewhere(bcfg):
++    (bcfg.home / backup.LAST_FILE).write_text("../../etc\n")
++    rsync = FakeRsync()
++    backup.run(bcfg, runner=rsync)
++    assert not any(a.startswith("--link-dest") for a in rsync.calls[0][0])
++
++
++@pytest.mark.parametrize("rsync, expect", [
++    (FakeRsync(returncode=255, stderr="noise\nssh: connect to host: No route to host"),
++     "rsync exit 255: ssh: connect to host: No route to host"),
++    (FakeRsync(raises=subprocess.TimeoutExpired("rsync", 60)), "timed out after 60 s"),
++    (FakeRsync(raises=FileNotFoundError("rsync")), "rsync is not installed"),
++])
++def test_failures_are_reported_not_raised_and_do_not_move_the_last_pointer(bcfg, rsync, expect):
++    (bcfg.home / backup.LAST_FILE).write_text("20261225-040000\n")
++    result = backup.run(bcfg, runner=rsync)
++    assert not result.ok and not result.skipped
++    assert result.detail == expect
++    assert (bcfg.home / backup.LAST_FILE).read_text().strip() == "20261225-040000"
++    assert not (bcfg.home / backup.STAGING_DIR).exists()
++    assert backup.last_result(bcfg)["ok"] is False
++
++
++def test_no_target_is_a_skip(cfg):
++    rsync = FakeRsync()
++    result = backup.run(cfg, runner=rsync)
++    assert result.skipped and not result.ok and rsync.calls == []
++
++
++def test_damaged_database_is_still_backed_up_raw_and_flagged(bcfg):
++    bcfg.memory_db_path.write_bytes(b"this is not a sqlite file" * 100)
++    result = backup.run(bcfg, runner=FakeRsync())
++    assert result.ok
++    assert result.detail.startswith("database copied raw, snapshot failed")
++    snap = Path(bcfg.backup_target) / result.snapshot
++    assert (snap / "memory.db").read_bytes().startswith(b"this is not a sqlite file")
++
++
++def test_shutdown_runs_the_backup_last_and_records_it_in_the_marker(bcfg, monkeypatch):
++    bcfg.shutdown_local_only = False
++    rsync = FakeRsync()
++    real_run = backup.run
++    monkeypatch.setattr(backup, "run", lambda cfg, reason: real_run(cfg, reason, runner=rsync))
++    with TestClient(create_app(bcfg, gateway=FakeGateway())) as client:
++        insert_memory(bcfg.memory_db_path, "Rain built her")
++        client.post("/shutdown", json={"mode": "halt"})
++        report = wait_done(client)
++    assert report["steps"][-1]["name"] == "backup" and report["steps"][-1]["ok"]
++    marker = read_json(bcfg.home / MARKER_FILE)
++    assert marker["backup"]["ok"] and marker["backup"]["reason"] == "shutdown"
++    snap = Path(bcfg.backup_target) / marker["backup"]["snapshot"]
++    # The snapshot was taken after the affect was written and the marker set.
++    assert (snap / "state.json").exists() and (snap / "shutdown.json").exists()
++    db = sqlite3.connect(str(snap / "memory.db"))
++    assert db.execute("SELECT text FROM memory").fetchall() == [("Rain built her",)]
++    db.close()
++
++
++def test_a_backup_that_fails_does_not_stop_the_shutdown(bcfg, monkeypatch):
++    bcfg.shutdown_local_only = False
++    rsync = FakeRsync(returncode=12, stderr="rsync: connection unexpectedly closed")
++    real_run = backup.run
++    monkeypatch.setattr(backup, "run", lambda cfg, reason: real_run(cfg, reason, runner=rsync))
++    with TestClient(create_app(bcfg, gateway=FakeGateway())) as client:
++        client.post("/shutdown", json={"mode": "halt"})
++        report = wait_done(client)
++    assert report["phase"] == "done"
++    marker = read_json(bcfg.home / MARKER_FILE)
++    assert marker["clean"] is True
++    assert marker["backup"]["ok"] is False
++    assert "connection unexpectedly closed" in marker["backup"]["detail"]
+diff --git a/tests/test_shutdown.py b/tests/test_shutdown.py
+new file mode 100644
+index 0000000..370d513
+--- /dev/null
++++ b/tests/test_shutdown.py
+@@ -0,0 +1,356 @@
++import asyncio
++import json
++import os
++import signal
++import socket
++import sqlite3
++import subprocess
++import sys
++import threading
++import time
++import urllib.request
++from pathlib import Path
++
++import pytest
++from fastapi.testclient import TestClient
++
++from kerfur_core import cli
++from kerfur_core.server import create_app
++from kerfur_core.state import MARKER_FILE, STATE_FILE, read_json
++
++from conftest import FakeGateway, insert_memory
++from test_server import until
++
++
++@pytest.fixture
++def scfg(cfg):
++    """Server config for shutdown tests: the test client is not loopback."""
++    cfg.shutdown_local_only = False
++    cfg.shutdown_inflight_sec = 0.3
++    return cfg
++
++
++def wait_done(client, limit=5.0):
++    end = time.time() + limit
++    while time.time() < end:
++        report = client.get("/status").json()["shutdown"]
++        if report and report["phase"] == "done":
++            return report
++        time.sleep(0.02)
++    raise AssertionError("shutdown did not finish")
++
++
++class SlowGateway(FakeGateway):
++    def __init__(self, delay):
++        super().__init__()
++        self.delay = delay
++
++    def call(self, system_text, user_text):
++        time.sleep(self.delay)
++        return super().call(system_text, user_text)
++
++
++# ----------------------------------------------------------------------
++# The sequence
++# ----------------------------------------------------------------------
++
++def test_sequence_runs_every_step_in_order_and_leaves_a_clean_marker(scfg):
++    with TestClient(create_app(scfg, gateway=FakeGateway())) as client:
++        r = client.post("/shutdown", json={"mode": "halt", "reason": "test"})
++        assert r.status_code == 202 and r.json() == {"accepted": True, "mode": "halt"}
++        report = wait_done(client)
++    names = [s["name"] for s in report["steps"]]
++    assert names == ["admit", "notify", "drain", "persist", "database", "marker", "backup"]
++    assert all(s["ok"] for s in report["steps"][:-1])
++    marker = read_json(scfg.home / MARKER_FILE)
++    assert marker["clean"] is True and marker["mode"] == "halt"
++    # No backup target in the test config: skipped, said so, did not block.
++    assert marker["backup"]["skipped"] is True
++    assert "backup_target" in marker["backup"]["detail"]
++
++
++def test_peripherals_get_final_state_then_quiet_then_the_socket_closes(scfg):
++    with TestClient(create_app(scfg, gateway=FakeGateway())) as client:
++        with client.websocket_connect("/ws") as ws:
++            ws.send_json({"type": "hello", "id": "head", "kind": "robot", "wants": ["state"]})
++            until(ws, "state")
++            client.post("/shutdown", json={"mode": "service"})
++            seen = []
++            with pytest.raises(Exception):   # the server closes the socket
++                for _ in range(200):
++                    seen.append(ws.receive_json())
++    quiet_at = next(i for i, m in enumerate(seen) if m["type"] == "quiet")
++    assert seen[quiet_at] == {"type": "quiet", "reason": "shutdown"}
++    last_state = [m for m in seen[:quiet_at] if m["type"] == "state"][-1]
++    assert last_state["wake_state"] == "shutting_down"
++    assert seen[quiet_at + 1:] == []         # nothing after the goodbye
++
++
++def test_new_wakes_are_refused_while_shutting_down(scfg):
++    gw = FakeGateway()
++    app = create_app(scfg, gateway=gw)
++    with TestClient(app) as client:
++        with client.websocket_connect("/ws") as ws:
++            app.state.core.wake_state = "shutting_down"   # step 1, held open
++            ws.send_json({"type": "nudge", "d_pleasure": 0.9})
++            ws.send_json({"type": "address", "text": "hello?"})
++            assert until(ws, "quiet") == {"type": "quiet", "reason": "shutdown"}
++            affect = client.get("/status").json()["affect"]
++    assert gw.seen == []
++    assert affect["pleasure"] == 0.0
++
++
++def test_a_reply_in_progress_is_allowed_to_finish(scfg):
++    scfg.shutdown_inflight_sec = 2.0
++    with TestClient(create_app(scfg, gateway=SlowGateway(0.3))) as client:
++        with client.websocket_connect("/ws") as ws:
++            ws.send_json({"type": "address", "text": "goodnight"})
++            time.sleep(0.1)                   # she is mid-reply
++            client.post("/shutdown", json={"mode": "service"})
++            say = until(ws, "say")
++        report = wait_done(client)
++    assert say["text"] == "mrrp."
++    drain = next(s for s in report["steps"] if s["name"] == "drain")
++    assert drain["detail"] == "1 finished, 0 cancelled"
++
++
++def test_a_reply_that_takes_too_long_is_cancelled_and_shutdown_continues(scfg):
++    scfg.shutdown_inflight_sec = 0.2
++    with TestClient(create_app(scfg, gateway=SlowGateway(1.5))) as client:
++        with client.websocket_connect("/ws") as ws:
++            ws.send_json({"type": "address", "text": "tell me a long story"})
++            time.sleep(0.1)
++            client.post("/shutdown", json={"mode": "service"})
++            report = wait_done(client)
++    drain = next(s for s in report["steps"] if s["name"] == "drain")
++    assert drain["detail"] == "0 finished, 1 cancelled"
++    assert read_json(scfg.home / MARKER_FILE)["clean"] is True
++
++
++def test_second_request_does_not_restart_or_change_the_mode(scfg):
++    with TestClient(create_app(scfg, gateway=FakeGateway())) as client:
++        first = client.post("/shutdown", json={"mode": "reboot"}).json()
++        second = client.post("/shutdown", json={"mode": "halt"}).json()
++        wait_done(client)
++    assert first == {"accepted": True, "mode": "reboot"}
++    assert second == {"accepted": False, "mode": "reboot"}
++
++
++def test_endpoint_rejects_remote_callers_and_unknown_modes(cfg):
++    with TestClient(create_app(cfg, gateway=FakeGateway())) as client:
++        # Default config: the test client's address is not loopback.
++        assert client.post("/shutdown", json={"mode": "halt"}).status_code == 403
++        assert client.get("/status").json()["wake_state"] == "awake"
++    cfg.shutdown_local_only = False
++    with TestClient(create_app(cfg, gateway=FakeGateway())) as client:
++        assert client.post("/shutdown", json={"mode": "explode"}).status_code == 400
++        assert client.get("/status").json()["shutdown"] is None
++
++
++def test_a_failing_step_is_recorded_and_the_rest_still_run(scfg, monkeypatch):
++    app = create_app(scfg, gateway=FakeGateway())
++    with TestClient(app) as client:
++        def boom():
++            raise sqlite3.OperationalError("disk I/O error")
++        monkeypatch.setattr(app.state.core.store, "checkpoint", boom)
++        client.post("/shutdown", json={"mode": "service"})
++        report = wait_done(client)
++    by_name = {s["name"]: s for s in report["steps"]}
++    assert by_name["database"]["ok"] is False
++    assert "disk I/O error" in by_name["database"]["detail"]
++    assert by_name["marker"]["ok"] is True
++    assert app.state.core.store.db is None       # closed even though the checkpoint failed
++
++
++def test_database_is_checkpointed_so_the_file_stands_alone(scfg):
++    with TestClient(create_app(scfg, gateway=FakeGateway())) as client:
++        insert_memory(scfg.memory_db_path, "Rain built her")
++        client.post("/shutdown", json={"mode": "service"})
++        wait_done(client)
++    wal = Path(str(scfg.memory_db_path) + "-wal")
++    assert not wal.exists() or wal.stat().st_size == 0
++    db = sqlite3.connect(str(scfg.memory_db_path))
++    assert db.execute("SELECT text FROM memory").fetchall() == [("Rain built her",)]
++    db.close()
++
++
++# ----------------------------------------------------------------------
++# Start-up counterpart
++# ----------------------------------------------------------------------
++
++def test_first_start_then_clean_stop_then_clean_start(scfg):
++    with TestClient(create_app(scfg, gateway=FakeGateway())) as client:
++        assert client.get("/status").json()["last_stop"] == {"kind": "first_start"}
++        assert not (scfg.home / MARKER_FILE).exists()
++        client.post("/shutdown", json={"mode": "halt"})
++        wait_done(client)
++    with TestClient(create_app(scfg, gateway=FakeGateway())) as client:
++        last = client.get("/status").json()["last_stop"]
++        # Consumed on start, so a crash from here on reads as unclean.
++        assert not (scfg.home / MARKER_FILE).exists()
++    assert last["kind"] == "clean" and last["mode"] == "halt"
++    assert last["backup"]["skipped"] is True
++
++
++def test_missing_marker_means_unclean_and_the_database_is_checked(scfg):
++    scfg.state_persist_sec = 0.05
++    with TestClient(create_app(scfg, gateway=FakeGateway())) as client:
++        time.sleep(0.3)                       # periodic persist has run
++        assert (scfg.home / STATE_FILE).exists()
++    os.remove(scfg.home / MARKER_FILE)        # what a power cut leaves behind
++    with TestClient(create_app(scfg, gateway=FakeGateway())) as client:
++        last = client.get("/status").json()["last_stop"]
++    assert last["kind"] == "unclean"
++    assert last["quick_check"] == "ok"
++
++
++def test_affect_and_mode_survive_a_restart_and_age_by_the_time_off(scfg):
++    scfg.decay_tau_sec = 100.0
++    with TestClient(create_app(scfg, gateway=FakeGateway())) as client:
++        with client.websocket_connect("/ws") as ws:
++            ws.send_json({"type": "nudge", "d_pleasure": 0.8, "mode_change": "bonding"})
++            time.sleep(0.1)
++        client.post("/shutdown", json={"mode": "service"})
++        wait_done(client)
++    saved = read_json(scfg.home / STATE_FILE)
++    assert 0.75 < saved["pleasure"] <= 0.8 and saved["mode"] == "bonding"
++
++    # Pretend she was off for one time constant.
++    saved["ts"] -= 100.0
++    (scfg.home / STATE_FILE).write_text(json.dumps(saved))
++    with TestClient(create_app(scfg, gateway=FakeGateway())) as client:
++        s = client.get("/status").json()
++    assert s["affect"]["mode"] == "bonding"
++    assert s["affect"]["pleasure"] == pytest.approx(saved["pleasure"] * 0.3679, rel=0.05)
++    assert 99.0 < s["last_stop"]["off_sec"] < 110.0
++
++
++def test_state_from_the_future_is_restored_without_decay(scfg):
++    (scfg.home / STATE_FILE).write_text(json.dumps(
++        {"pleasure": 0.5, "arousal": "junk", "dominance": 7, "mode": "", "ts": time.time() + 3600}))
++    app = create_app(scfg, gateway=FakeGateway())
++    with TestClient(app) as client:
++        s = client.get("/status").json()
++    assert s["last_stop"]["off_sec"] == 0.0
++    assert 0.45 < s["affect"]["pleasure"] <= 0.5
++    assert s["affect"]["arousal"] == 0.0
++    assert s["affect"]["dominance"] <= 1.0
++    assert s["affect"]["mode"] == "default"
++
++
++def test_corrupt_state_file_starts_her_neutral_and_counts_as_unclean(scfg):
++    (scfg.home / STATE_FILE).write_text("{not json")
++    with TestClient(create_app(scfg, gateway=FakeGateway())) as client:
++        s = client.get("/status").json()
++    assert s["affect"]["pleasure"] == 0.0
++    assert s["last_stop"]["kind"] == "unclean"
++
++
++def test_exit_without_the_sequence_still_saves_state_and_marks_clean(scfg):
++    with TestClient(create_app(scfg, gateway=FakeGateway())) as client:
++        with client.websocket_connect("/ws") as ws:
++            ws.send_json({"type": "nudge", "d_arousal": 0.6})
++            time.sleep(0.1)
++    marker = read_json(scfg.home / MARKER_FILE)
++    assert marker["clean"] is True and marker["reason"] == "lifespan ended"
++    assert read_json(scfg.home / STATE_FILE)["arousal"] > 0.4
++
++
++# ----------------------------------------------------------------------
++# The real process: SIGTERM and the kerfurshutdown command
++# ----------------------------------------------------------------------
++
++def free_port():
++    with socket.socket() as s:
++        s.bind(("127.0.0.1", 0))
++        return s.getsockname()[1]
++
++
++@pytest.fixture
++def live(home):
++    """A real kerfur-core process on a free port."""
++    port = free_port()
++    (home / "core.toml").write_text(
++        f'host = "127.0.0.1"\nport = {port}\n'
++        'llm_url = "http://127.0.0.1:9/v1/chat/completions"\n'
++        "shutdown_inflight_sec = 0.5\n")
++    env = {**os.environ, "KERFUR_HOME": str(home)}
++    proc = subprocess.Popen([sys.executable, "-m", "kerfur_core.server"], env=env,
++                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
++    base = f"http://127.0.0.1:{port}"
++    for _ in range(100):
++        try:
++            urllib.request.urlopen(base + "/status", timeout=0.5).read()
++            break
++        except OSError:
++            time.sleep(0.05)
++    else:
++        proc.kill()
++        raise AssertionError("server did not start:\n" + proc.stdout.read())
++    yield proc, base, home, env
++    if proc.poll() is None:
++        proc.kill()
++    proc.wait(timeout=5)
++
++
++def test_sigterm_runs_the_sequence_before_the_sockets_close(live):
++    proc, base, home, _ = live
++    from websockets.sync.client import connect
++    with connect(base.replace("http", "ws") + "/ws") as ws:
++        ws.send(json.dumps({"type": "hello", "id": "head", "kind": "robot"}))
++        time.sleep(0.1)
++        proc.send_signal(signal.SIGTERM)
++        got = []
++        try:
++            while True:
++                got.append(json.loads(ws.recv(timeout=5)))
++        except Exception:
++            pass
++    assert {"type": "quiet", "reason": "shutdown"} in got
++    assert proc.wait(timeout=10) == 0
++    marker = read_json(home / MARKER_FILE)
++    assert marker["clean"] is True and marker["reason"].startswith("signal")
++    assert [s["name"] for s in marker["steps"]][-1] == "backup"
++
++
++def test_kerfurshutdown_service_mode_stops_the_core_and_reports(live, monkeypatch, capsys):
++    proc, base, home, env = live
++    monkeypatch.setenv("KERFUR_HOME", str(home))
++    called = []
++    monkeypatch.setattr(cli, "_host_action", lambda a: called.append(a) or 0)
++    assert cli.main(["--service"]) == 0
++    out = capsys.readouterr().out
++    assert proc.wait(timeout=10) == 0
++    assert called == []                       # the host is left alone
++    assert "shutdown started (mode: service)" in out
++    for name in ("notify", "drain", "persist", "database", "marker"):
++        assert f"[ok  ] {name}" in out
++    assert "backup: skipped (no backup_target configured)" in out
++    assert out.rstrip().endswith("core stopped")
++
++
++def test_kerfurshutdown_default_is_halt_and_the_host_action_comes_last(live, monkeypatch, capsys):
++    proc, base, home, env = live
++    monkeypatch.setenv("KERFUR_HOME", str(home))
++    order = []
++
++    def host(action):
++        order.append((action, proc.poll()))   # was the core already gone?
++        return 0
++
++    monkeypatch.setattr(cli, "_host_action", host)
++    assert cli.main([]) == 0
++    assert order and order[0][0] == "poweroff"
++    assert read_json(home / MARKER_FILE)["mode"] == "halt"
++    proc.wait(timeout=10)
++
++
++def test_kerfurshutdown_when_the_core_is_not_running(home, monkeypatch, capsys):
++    monkeypatch.setenv("KERFUR_HOME", str(home))
++    (home / "core.toml").write_text(f"port = {free_port()}\n")
++    called = []
++    monkeypatch.setattr(cli, "_host_action", lambda a: called.append(a) or 0)
++    assert cli.main(["--service"]) == 1
++    assert cli.main(["--reboot"]) == 0
++    assert called == ["reboot"]
++    assert "nothing to save" in capsys.readouterr().out
+-- 
+2.43.0
+
