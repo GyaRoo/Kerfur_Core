@@ -49,6 +49,9 @@ Everything persistent lives under `~/.kerfur` (override with `KERFUR_HOME`):
   core.toml        optional settings; see core.example.toml
   secrets.env      LITELLM_MASTER_KEY=...
   memory.db        created on first start; an existing one opens as is
+  state.json       affect between runs (written by the service)
+  shutdown.json    clean-shutdown marker (written by the service)
+  backup.json      result of the last backup
   persona/
     identity.md
     voice.md
@@ -78,6 +81,76 @@ runs on the same box.
 
 `systemd/kerfur-core.service` is an example unit.
 
+## Shutdown
+
+The core is meant to stay on. Stopping it goes through one sequence
+(`kerfur_core/shutdown.py`), whatever started it:
+
+| Step | What happens |
+|---|---|
+| admit | `wake_state` becomes `shutting_down`; new wakes get `quiet {reason: shutdown}` |
+| notify | Every peripheral gets a last `state`, then `quiet {reason: shutdown}` |
+| drain | A reply in progress may finish (`shutdown_inflight_sec`), then it is cancelled |
+| persist | The heartbeat stops; affect goes to `~/.kerfur/state.json` |
+| database | WAL checkpoint, store closed |
+| marker | `~/.kerfur/shutdown.json` written with `clean: true`; sockets closed |
+| backup | `~/.kerfur` copied to `backup_target`, with `backup_timeout_sec` |
+| exit | Marker rewritten with the backup result; the process exits with status 0 |
+
+A step that fails or times out is recorded and the next one still runs. There
+are no model calls in the sequence. A failed or skipped backup never blocks it.
+
+Triggers:
+
+```
+kerfurshutdown             # sequence, then power the host off
+kerfurshutdown --reboot    # sequence, then reboot
+kerfurshutdown --service   # sequence only; the host stays up
+```
+
+`systemctl stop kerfur-core` and a plain `systemctl poweroff` send SIGTERM,
+which runs the same sequence (as mode `service`). `POST /shutdown
+{"mode": "service|reboot|halt"}` is what the command uses; by default it
+answers only to requests from the machine itself. `Core.request_shutdown()`
+is the single entry point a future shutdown tool will call.
+
+The service never powers the host off itself. The command does that, after
+the service has exited, using `systemctl poweroff` (and `sudo` if needed).
+After a halt the board stays powered until power is cut.
+
+On start, the core restores affect from `state.json` and ages it by the time
+she was off. If `state.json` exists but the marker does not, the last stop
+was not clean: it runs SQLite's `quick_check` and reports the result under
+`last_stop` in `/status`. Affect is also written every `state_persist_sec`,
+so a power cut loses at most that much.
+
+## Backup
+
+Set `backup_target` in `core.toml` to an rsync destination on another machine.
+Each backup is a dated directory there; unchanged files are hard links to the
+previous snapshot. `secrets.env` is left out unless `backup_include_secrets`
+is true. The database is snapshotted with `VACUUM INTO`, so backing up while
+the service runs is safe.
+
+One-time setup, from the core:
+
+```
+ssh-keygen -t ed25519 -f ~/.ssh/kerfur_backup -N ""
+ssh-copy-id -i ~/.ssh/kerfur_backup.pub roo@<target-ip>
+ssh -i ~/.ssh/kerfur_backup roo@<target-ip> true     # accepts the host key once
+kerfur-backup                                        # first snapshot, by hand
+```
+
+`kerfur-backup` is what `systemd/kerfur-backup.timer` runs (daily at 04:00).
+The shutdown sequence calls the same code. The last result is in
+`~/.kerfur/backup.json` and under `backup` in `/status`.
+
+To restore: stop the service, copy a snapshot directory over `~/.kerfur`, put
+`secrets.env` back, start the service.
+
+Old snapshots are not pruned. Her home is small; prune on the target when it
+matters.
+
 ## Peripheral protocol (v0)
 
 JSON over `/ws`. A superset of what the Kerferface hub carries.
@@ -98,7 +171,7 @@ Down, core to peripheral:
 | `{"type":"say","text","kind","pleasure","arousal","dominance"}` | Everyone | Her reply. PAD is her state when she spoke. |
 | `{"type":"heard","text","source"}` | Everyone but the sender | What someone typed. |
 | `{"type":"quiet","reason"}` | The sender | She was woken but could not answer. |
-| `{"type":"state","pleasure","arousal","dominance","mode","ts"}` | Peripherals that asked | At `tick_rate_hz`. |
+| `{"type":"state","pleasure","arousal","dominance","mode","wake_state","ts"}` | Peripherals that asked | At `tick_rate_hz`. `wake_state` is `awake` or `shutting_down`. |
 
 Unknown types are ignored both ways.
 
@@ -111,7 +184,6 @@ These map one to one onto the ROS side for a later bridge node:
 - Conversation history: each wake is single-shot, as it was in ROS.
 - Automatic memory writes: tier-1 rows are still inserted by hand.
 - Mood (the slow layer), the appraisal table and LLM interpretation.
-- PAD persistence across restarts: she starts neutral.
 - The face and blabber score: `say` carries text only, so a browser gets chat
   but not her face. That is phase B.
 - Authentication: the socket trusts the network it is on.

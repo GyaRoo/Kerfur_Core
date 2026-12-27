@@ -1,0 +1,14 @@
+# Scheduled backup of ~/.kerfur to backup_target. Adjust User and the venv
+# path to match kerfur-core.service, then:
+#   sudo cp systemd/kerfur-backup.service systemd/kerfur-backup.timer /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now kerfur-backup.timer
+[Unit]
+Description=Kerfur core backup
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=roo
+Environment=KERFUR_HOME=/home/roo/.kerfur
+ExecStart=/home/roo/kerfur-core/.venv/bin/kerfur-backup

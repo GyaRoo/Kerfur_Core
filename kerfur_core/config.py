@@ -7,6 +7,8 @@ her to other hardware is copying that directory and starting the service.
       core.toml          this file's settings (optional)
       secrets.env        LITELLM_MASTER_KEY=...
       memory.db          SQLite store
+      state.json         affect between runs (written by the service)
+      shutdown.json      clean-shutdown marker (written by the service)
       persona/
         identity.md
         voice.md
@@ -55,6 +57,18 @@ class Config:
 
     # --- input limits ---
     max_address_chars: int = 500     # cap on what a text box can push into the prompt
+
+    # --- persistence and shutdown ---
+    state_persist_sec: float = 30.0      # how often affect is written to state.json
+    shutdown_deadline_sec: float = 30.0  # budget for everything before the backup
+    shutdown_inflight_sec: float = 10.0  # how long a reply in progress may finish
+    shutdown_local_only: bool = True     # POST /shutdown only from this machine
+
+    # --- backup ---
+    backup_target: str = ""              # rsync destination, e.g. "roo@192.168.88.20:kerfur-backups"
+    backup_ssh_key: str = ""             # private key for that login; empty = ssh's default
+    backup_timeout_sec: float = 60.0     # whole backup, staging included
+    backup_include_secrets: bool = False # copy secrets.env too
 
 
 _PATH_FIELDS = {"home", "persona_dir", "memory_db_path", "secrets_file"}

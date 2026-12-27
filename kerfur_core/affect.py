@@ -52,6 +52,24 @@ class AffectEngine:
         self.arousal *= k
         self.dominance *= k
 
+    def restore(self, state: dict, elapsed_sec: float = 0.0) -> None:
+        """Load a persisted snapshot, then age it by the time she was off.
+        Anything missing or non-finite in the snapshot becomes neutral."""
+        def axis(name: str) -> float:
+            try:
+                x = float(state.get(name, 0.0))
+            except (TypeError, ValueError):
+                return 0.0
+            return clamp(x) if math.isfinite(x) else 0.0
+
+        self.pleasure = axis("pleasure")
+        self.arousal = axis("arousal")
+        self.dominance = axis("dominance")
+        mode = state.get("mode")
+        if isinstance(mode, str) and mode:
+            self.mode = mode
+        self.tick(elapsed_sec)
+
     def snapshot(self) -> dict:
         return {
             "pleasure": self.pleasure,

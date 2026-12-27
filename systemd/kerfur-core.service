@@ -5,6 +5,9 @@
 Description=Kerfur core (mind service)
 After=network-online.target
 Wants=network-online.target
+# If LiteLLM runs as a unit on this box, name it here so it is stopped after
+# the core. The shutdown sequence itself makes no model calls.
+# After=litellm.service
 
 [Service]
 User=roo
@@ -12,6 +15,10 @@ Environment=KERFUR_HOME=/home/roo/.kerfur
 ExecStart=/home/roo/kerfur-core/.venv/bin/kerfur-core
 Restart=on-failure
 RestartSec=3
+# SIGTERM starts the shutdown sequence. Give it room before systemd kills
+# the process: shutdown_deadline_sec (30) + backup_timeout_sec (60) + slack.
+# A clean exit is status 0, which Restart=on-failure does not restart.
+TimeoutStopSec=120
 
 [Install]
 WantedBy=multi-user.target

@@ -1,0 +1,10 @@
+[Unit]
+Description=Kerfur core backup, daily
+
+[Timer]
+OnCalendar=*-*-* 04:00:00
+# Run at the next start if the box was off at 04:00.
+Persistent=true
+
+[Install]
+WantedBy=timers.target

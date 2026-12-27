@@ -26,6 +26,20 @@ log_full_prompt = false     # true prints every prompt to the log
 [input]
 max_address_chars = 500
 
+[shutdown]
+state_persist_sec = 30.0        # affect is written to state.json this often
+shutdown_deadline_sec = 30.0    # budget for every step before the backup
+shutdown_inflight_sec = 10.0    # a reply in progress may take this long to finish
+shutdown_local_only = true      # POST /shutdown only from this machine
+
+[backup]
+# Not a default: with no target the backup is skipped and reported as such.
+# Use the literal IP. The directory is created by rsync on first run.
+# backup_target = "roo@192.168.88.20:kerfur-backups"
+# backup_ssh_key = "~/.ssh/kerfur_backup"
+backup_timeout_sec = 60.0
+backup_include_secrets = false  # true also copies secrets.env to the target
+
 # [paths]                   # default to locations under ~/.kerfur
 # persona_dir = "~/.kerfur/persona"
 # memory_db_path = "~/.kerfur/memory.db"

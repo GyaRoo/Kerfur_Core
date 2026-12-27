@@ -84,6 +84,22 @@ class MemoryStore:
             return {"total": 0, "core": 0}
         return {"total": total, "core": core}
 
+    def quick_check(self) -> str:
+        """SQLite's own integrity check. "ok" when the file is sound."""
+        if self.db is None:
+            return "store not open"
+        try:
+            rows = self.db.execute("PRAGMA quick_check").fetchall()
+        except sqlite3.Error as e:
+            return f"check failed: {e}"
+        return "; ".join(str(r[0]) for r in rows) or "ok"
+
+    def checkpoint(self) -> None:
+        """Fold the WAL back into the main file, so memory.db is complete
+        on its own. Raises on failure; the caller decides what that means."""
+        if self.db is not None:
+            self.db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
     def close(self) -> None:
         if self.db is not None:
             self.db.close()
