@@ -12,7 +12,7 @@ Wants=network-online.target
 [Service]
 User=roo
 Environment=KERFUR_HOME=/home/roo/.kerfur
-ExecStart=/home/roo/kerfur-core/.venv/bin/kerfur-core
+ExecStart=/home/roo/Kerfur_Core/.venv/bin/kerfur-core
 Restart=on-failure
 RestartSec=3
 # SIGTERM starts the shutdown sequence. Give it room before systemd kills

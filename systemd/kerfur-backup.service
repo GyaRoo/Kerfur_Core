@@ -11,4 +11,4 @@ Wants=network-online.target
 Type=oneshot
 User=roo
 Environment=KERFUR_HOME=/home/roo/.kerfur
-ExecStart=/home/roo/kerfur-core/.venv/bin/kerfur-backup
+ExecStart=/home/roo/Kerfur_Core/.venv/bin/kerfur-backup
