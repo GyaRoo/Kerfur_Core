@@ -137,7 +137,7 @@ One-time setup, from the core:
 ```
 ssh-keygen -t ed25519 -f ~/.ssh/kerfur_backup -N ""
 ssh-copy-id -i ~/.ssh/kerfur_backup.pub roo@<target-ip>
-ssh -i ~/.ssh/kerfur_backup roo@<target-ip> true     # accepts the host key once
+ssh -i ~/.ssh/kerfur_backup roo@<target-ip> mkdir -p kerfur-backups   # accepts the host key once, creates the target
 kerfur-backup                                        # first snapshot, by hand
 ```
 

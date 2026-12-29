@@ -34,7 +34,9 @@ shutdown_local_only = true      # POST /shutdown only from this machine
 
 [backup]
 # Not a default: with no target the backup is skipped and reported as such.
-# Use the literal IP. The directory is created by rsync on first run.
+# Use the literal IP. The directory must already exist on the target
+# (mkdir -p ~/kerfur-backups there); rsync creates only the dated snapshot
+# folders inside it.
 # backup_target = "roo@192.168.88.20:kerfur-backups"
 # backup_ssh_key = "~/.ssh/kerfur_backup"
 backup_timeout_sec = 60.0
