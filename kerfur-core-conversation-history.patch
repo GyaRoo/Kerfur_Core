@@ -1,0 +1,759 @@
+From ece5fe97045736ba4be55dccbe591ce9be95df7b Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 29 Dec 2026 23:01:19 -0500
+Subject: [PATCH] Conversation history
+
+- conversation table in memory.db: every wake is a turn from someone
+  else, every reply a turn of hers. Created on first open; an existing
+  database needs no migration.
+- history.py formats the recent turns for the prompt: oldest first,
+  whole turns only within history_max_tokens, long pauses spelled out.
+- context.py: fifth slot, in the volatile suffix between her state and
+  the trigger. Unreadable history marks the prompt degraded.
+- One stream across peripherals; survives restarts; what she heard is
+  kept even when the gateway fails.
+- /status: conversation turn count. Version 0.3.0.
+---
+ README.md                    |  31 ++++-
+ core.example.toml            |   5 +
+ kerfur_core/__init__.py      |   2 +-
+ kerfur_core/config.py        |   5 +
+ kerfur_core/consciousness.py |   8 ++
+ kerfur_core/context.py       |  40 +++++-
+ kerfur_core/history.py       |  90 ++++++++++++
+ kerfur_core/server.py        |   5 +
+ kerfur_core/store.py         |  66 ++++++++-
+ pyproject.toml               |   2 +-
+ tests/test_history.py        | 261 +++++++++++++++++++++++++++++++++++
+ 11 files changed, 505 insertions(+), 10 deletions(-)
+ create mode 100644 kerfur_core/history.py
+ create mode 100644 tests/test_history.py
+
+diff --git a/README.md b/README.md
+index 9f820a8..973bcde 100644
+--- a/README.md
++++ b/README.md
+@@ -81,6 +81,36 @@ runs on the same box.
+ 
+ `systemd/kerfur-core.service` is an example unit.
+ 
++## Conversation history
++
++Every wake is recorded as a turn from someone else, and every reply as a turn
++of hers, in the `conversation` table of `memory.db`. The most recent turns go
++into the prompt between her current state and the new trigger:
++
++```
++Recent conversation, oldest first. Lines starting "Kerfur:" are what you said.
++[address via head] good night
++Kerfur: sleep well.
++(about 8 hours pass)
++[address via browser] morning
++```
++
++- It is one stream: turns from the robot and from a browser are the same
++  conversation. The name after `via` is the peripheral's id.
++- `history_max_turns` and `history_max_tokens` bound it. Whole turns are
++  dropped from the oldest end; a turn is never cut.
++- A pause longer than `history_gap_sec` is spelled out.
++- What she heard is recorded even when she could not answer.
++- Nothing is ever deleted from the table. It is plain text and small; the
++  memory write path (not built yet) is what will eventually digest it.
++- An older `memory.db` gains the table on first start. No migration step.
++
++`/status` shows the turn count under `conversation`. To read it directly:
++
++```
++sqlite3 ~/.kerfur/memory.db "SELECT datetime(ts,'unixepoch','localtime'), speaker, source, text FROM conversation ORDER BY id DESC LIMIT 20"
++```
++
+ ## Shutdown
+ 
+ The core is meant to stay on. Stopping it goes through one sequence
+@@ -181,7 +211,6 @@ These map one to one onto the ROS side for a later bridge node:
+ 
+ ## Not in this version
+ 
+-- Conversation history: each wake is single-shot, as it was in ROS.
+ - Automatic memory writes: tier-1 rows are still inserted by hand.
+ - Mood (the slow layer), the appraisal table and LLM interpretation.
+ - The face and blabber score: `say` carries text only, so a browser gets chat
+diff --git a/core.example.toml b/core.example.toml
+index d57e673..3d8354f 100644
+--- a/core.example.toml
++++ b/core.example.toml
+@@ -26,6 +26,11 @@ log_full_prompt = false     # true prints every prompt to the log
+ [input]
+ max_address_chars = 500
+ 
++[history]
++history_max_turns = 20          # most turns put in the prompt; 0 switches history off
++history_max_tokens = 600        # budget for the history block; whole turns only
++history_gap_sec = 1800.0        # a pause longer than this is spelled out for her
++
+ [shutdown]
+ state_persist_sec = 30.0        # affect is written to state.json this often
+ shutdown_deadline_sec = 30.0    # budget for every step before the backup
+diff --git a/kerfur_core/__init__.py b/kerfur_core/__init__.py
+index e85415b..cfd194a 100644
+--- a/kerfur_core/__init__.py
++++ b/kerfur_core/__init__.py
+@@ -1,3 +1,3 @@
+ """Kerfur core: her mind as a standalone service. No ROS in here."""
+ 
+-__version__ = "0.2.0"
++__version__ = "0.3.0"
+diff --git a/kerfur_core/config.py b/kerfur_core/config.py
+index d6c7f61..dd08d80 100644
+--- a/kerfur_core/config.py
++++ b/kerfur_core/config.py
+@@ -43,6 +43,11 @@ class Config:
+     core_reload_sec: float = 30.0    # how often tier-1 rows are re-read
+     log_full_prompt: bool = False
+ 
++    # --- conversation history ---
++    history_max_turns: int = 20      # most turns put in the prompt; 0 switches history off
++    history_max_tokens: int = 600    # budget for the history block (whole turns only)
++    history_gap_sec: float = 1800.0  # a pause longer than this is spelled out in the prompt
++
+     # --- affect ---
+     tick_rate_hz: float = 10.0       # decay step and state broadcast rate
+     decay_tau_sec: float = 25.0      # seconds for a mood to fall to ~37%
+diff --git a/kerfur_core/consciousness.py b/kerfur_core/consciousness.py
+index 6374bde..b9e7675 100644
+--- a/kerfur_core/consciousness.py
++++ b/kerfur_core/consciousness.py
+@@ -19,6 +19,7 @@ from dataclasses import dataclass
+ 
+ from .affect import AffectEngine, clamp
+ from .context import ContextAssembler
++from .history import SPEAKER_KERFUR, SPEAKER_OTHER
+ 
+ log = logging.getLogger("kerfur.consciousness")
+ 
+@@ -76,6 +77,12 @@ class Consciousness:
+             # answer might be off.
+             log.warning("context degraded (hashes=%s)", "/".join(ctx.slot_hashes))
+ 
++        # Recorded after the prompt is built (the trigger is already in it as
++        # "What woke you") and before the call, so what she heard is kept
++        # even if she cannot answer.
++        self.context.store.add_turn(SPEAKER_OTHER, content, source=source,
++                                    kind=trigger_type)
++
+         user_text = ctx.volatile_suffix + "\n\n" + FORMAT_INSTRUCTION
+         try:
+             result = await asyncio.to_thread(
+@@ -101,6 +108,7 @@ class Consciousness:
+         thinking = str(result.get("thinking", "") or "")
+         log.info("[thinking: %s]", thinking)
+         log.info('Kerfur says: "%s"', utterance)
++        self.context.store.add_turn(SPEAKER_KERFUR, utterance, kind="lucid")
+         return Lucid(
+             utterance=utterance,
+             thinking=thinking,
+diff --git a/kerfur_core/context.py b/kerfur_core/context.py
+index 1239950..f397747 100644
+--- a/kerfur_core/context.py
++++ b/kerfur_core/context.py
+@@ -2,11 +2,12 @@
+ 
+ Ported from kerfur_memory/context_server.py. Single owner of prompt text.
+ 
+-Four slots:
++Five slots:
+   identity  - who she is (persona/identity.md, cacheable)
+   voice     - output contract (persona/voice.md, cacheable)
+   core      - tier-1 memory rows (SQLite, cacheable, reloaded on a timer)
+   snapshot  - live PAD state (volatile)
++  history   - the recent conversation (SQLite, volatile, read on every call)
+ 
+ The result is split at the cache boundary: cacheable_prefix changes only
+ when a file or a core row changes; volatile_suffix changes every call.
+@@ -20,12 +21,14 @@ from __future__ import annotations
+ 
+ import hashlib
+ import logging
++import time
+ from dataclasses import dataclass
+ from pathlib import Path
+ 
+ import yaml
+ 
+ from .affect import AffectEngine
++from .history import format_history
+ from .store import MemoryStore
+ 
+ log = logging.getLogger("kerfur.context")
+@@ -88,12 +91,18 @@ def _cap(text: str, max_tokens: int, slot_name: str) -> tuple[str, bool]:
+ 
+ class ContextAssembler:
+     def __init__(self, persona_dir: Path, store: MemoryStore, affect: AffectEngine,
+-                 core_max_tokens: int = 500, log_full_prompt: bool = False):
++                 core_max_tokens: int = 500, log_full_prompt: bool = False,
++                 history_max_turns: int = 20, history_max_tokens: int = 600,
++                 history_gap_sec: float = 1800.0):
+         self.persona_dir = Path(persona_dir)
+         self.store = store
+         self.affect = affect
+         self.core_max_tokens = core_max_tokens
+         self.log_full_prompt = log_full_prompt
++        self.history_max_turns = history_max_turns
++        self.history_max_tokens = history_max_tokens
++        self.history_gap_sec = history_gap_sec
++        self.last_history_turns = 0   # for /status: how many went into the last prompt
+ 
+         self.identity = self._load_slot("identity", default_max=250)
+         self.voice = self._load_slot("voice", default_max=150)
+@@ -168,6 +177,20 @@ class ContextAssembler:
+             f"dominance={s['dominance']:+.2f} mode={s['mode']}"
+         )
+ 
++    def _history(self) -> tuple[str, bool]:
++        """The recent-conversation block and whether it could be read.
++        Empty with ok=True is normal: nobody has spoken to her yet, or
++        history is switched off (history_max_turns = 0)."""
++        if self.history_max_turns <= 0:
++            return "", True
++        turns = self.store.recent_turns(self.history_max_turns)
++        if turns is None:
++            return "", False
++        body, kept = format_history(turns, time.time(), self.history_max_tokens,
++                                    self.history_gap_sec)
++        self.last_history_turns = kept
++        return body, True
++
+     def assemble(self, trigger_text: str, agent_result: str = "",
+                  pass_type: str = "render") -> Assembled:
+         identity_body, t1 = _cap(self.identity.body, self.identity.max_tokens, "identity")
+@@ -180,7 +203,10 @@ class ContextAssembler:
+         prefix = "\n\n".join(prefix_parts)
+ 
+         snapshot = self._snapshot()
++        history, history_ok = self._history()
+         suffix_parts = [snapshot]
++        if history:
++            suffix_parts.append(history)
+         if agent_result:
+             suffix_parts.append("Facts:\n" + agent_result)
+         suffix_parts.append(trigger_text)
+@@ -190,10 +216,14 @@ class ContextAssembler:
+             cacheable_prefix=prefix,
+             volatile_suffix=suffix,
+             slot_hashes=[self.identity.hash, self.voice.hash, self.core.hash,
+-                         short_hash(snapshot)],
++                         short_hash(snapshot), short_hash(history)],
+             slot_tokens=[count_tokens(identity_body), count_tokens(voice_body),
+-                         count_tokens(self.core.body), count_tokens(snapshot)],
+-            degraded=(not self.identity.ok or not self.voice.ok or truncated),
++                         count_tokens(self.core.body), count_tokens(snapshot),
++                         count_tokens(history)],
++            # A history that could not be read means she answers as if the
++            # conversation never happened; that is worth flagging.
++            degraded=(not self.identity.ok or not self.voice.ok or truncated
++                      or not history_ok),
+         )
+         log.info("assembled [%s] hashes=%s tokens=%s degraded=%s", pass_type,
+                  "/".join(out.slot_hashes), out.slot_tokens, out.degraded)
+diff --git a/kerfur_core/history.py b/kerfur_core/history.py
+new file mode 100644
+index 0000000..a68d41c
+--- /dev/null
++++ b/kerfur_core/history.py
+@@ -0,0 +1,90 @@
++"""Conversation history: what was said to her and what she said back.
++
++Every wake is a turn from someone else; every reply is a turn of hers. Turns
++are stored in memory.db (table `conversation`) and the most recent ones go
++into the prompt, so she can follow a conversation instead of meeting every
++message cold.
++
++It is one stream across all peripherals: a line typed on the robot and a
++line typed in a browser are the same conversation.
++
++This file only formats. Storage is in store.py; the prompt slot is in
++context.py; the writes happen in consciousness.py.
++"""
++
++from __future__ import annotations
++
++from dataclasses import dataclass
++
++SPEAKER_OTHER = "other"
++SPEAKER_KERFUR = "kerfur"
++
++HEADER = ('Recent conversation, oldest first. Lines starting "Kerfur:" are '
++          "what you said.")
++
++
++@dataclass
++class Turn:
++    ts: float
++    speaker: str   # SPEAKER_OTHER or SPEAKER_KERFUR
++    source: str    # peripheral id for someone else's turn; "" for hers
++    kind: str      # trigger type (address, event, ...) or her utterance kind
++    text: str
++
++
++def count_tokens(text: str) -> int:
++    """Whitespace words: the same estimate the other slots are budgeted with."""
++    return len(text.split())
++
++
++def humanize(seconds: float) -> str:
++    """A rough duration a reader takes in at a glance: 'about 3 hours'."""
++    minutes = seconds / 60.0
++    if minutes < 1.5:
++        return "about a minute"
++    if minutes < 90:
++        return f"about {round(minutes)} minutes"
++    hours = minutes / 60.0
++    if hours < 36:
++        return f"about {round(hours)} hours"
++    return f"about {round(hours / 24.0)} days"
++
++
++def line(turn: Turn) -> str:
++    if turn.speaker == SPEAKER_KERFUR:
++        return f"Kerfur: {turn.text}"
++    via = f" via {turn.source}" if turn.source else ""
++    return f"[{turn.kind or 'event'}{via}] {turn.text}"
++
++
++def format_history(turns: list[Turn], now: float, max_tokens: int,
++                   gap_sec: float) -> tuple[str, int]:
++    """The history block for the prompt, and how many turns it holds.
++
++    `turns` is oldest first. Whole turns are kept from the newest backwards
++    until max_tokens is used up; a turn is never cut in the middle. A pause
++    longer than gap_sec between two turns, or between the last turn and now,
++    gets a line saying how long, so she can tell a reply from a new day.
++    Returns ("", 0) when there is nothing to show.
++    """
++    kept: list[Turn] = []
++    used = 0
++    for turn in reversed(turns):
++        cost = count_tokens(line(turn))
++        if used + cost > max_tokens:
++            break
++        kept.append(turn)
++        used += cost
++    kept.reverse()
++    if not kept:
++        return "", 0
++
++    out = [HEADER]
++    for prev, turn in zip([None] + kept[:-1], kept):
++        if prev is not None and turn.ts - prev.ts > gap_sec:
++            out.append(f"({humanize(turn.ts - prev.ts)} pass)")
++        out.append(line(turn))
++    since = now - kept[-1].ts
++    if since > gap_sec:
++        out.append(f"(that was {humanize(since)} ago)")
++    return "\n".join(out), len(kept)
+diff --git a/kerfur_core/server.py b/kerfur_core/server.py
+index 1fdd8ac..75967e2 100644
+--- a/kerfur_core/server.py
++++ b/kerfur_core/server.py
+@@ -95,6 +95,9 @@ class Core:
+             cfg.persona_dir, self.store, self.affect,
+             core_max_tokens=cfg.core_max_tokens,
+             log_full_prompt=cfg.log_full_prompt,
++            history_max_turns=cfg.history_max_turns,
++            history_max_tokens=cfg.history_max_tokens,
++            history_gap_sec=cfg.history_gap_sec,
+         )
+         self.gateway = gateway or Gateway(
+             cfg.llm_url, cfg.llm_model, cfg.secrets_file,
+@@ -340,6 +343,8 @@ class Core:
+             "memory": {"ok": self.store.ok, "path": str(self.store.path),
+                        "error": self.store.error, **self.store.counts()},
+             "slots": self.context.status(),
++            "conversation": {**self.store.conversation_counts(),
++                             "in_last_prompt": self.context.last_history_turns},
+             "last_stop": self.last_stop,
+             "shutdown": self.shutdown_report,
+             "backup": {"target": self.cfg.backup_target,
+diff --git a/kerfur_core/store.py b/kerfur_core/store.py
+index 94542c5..98f1923 100644
+--- a/kerfur_core/store.py
++++ b/kerfur_core/store.py
+@@ -2,8 +2,12 @@
+ existing ~/.kerfur/memory.db opens as is.
+ 
+ Tiers: 1 is always in the prompt (core). 2 is archival, retrieved on demand
+-(not built yet). Rows are still inserted by hand; there is no automatic
+-write path in this version.
++(not built yet). Memory rows are still inserted by hand; there is no automatic
++write path for them in this version.
++
++The `conversation` table is separate: every turn of the conversation is
++written to it as it happens (see history.py). It is created on first open, so
++an older memory.db gains it without any migration step.
+ 
+ Fails soft: an unopenable store leaves `ok` False and reads return nothing.
+ """
+@@ -12,8 +16,11 @@ from __future__ import annotations
+ 
+ import logging
+ import sqlite3
++import time
+ from pathlib import Path
+ 
++from .history import Turn
++
+ log = logging.getLogger("kerfur.store")
+ 
+ TIER_CORE = 1
+@@ -31,6 +38,16 @@ CREATE TABLE IF NOT EXISTS memory (
+   last_seen   INTEGER NOT NULL
+ );
+ CREATE INDEX IF NOT EXISTS idx_memory_tier_sal ON memory(tier, salience DESC);
++
++CREATE TABLE IF NOT EXISTS conversation (
++  id          INTEGER PRIMARY KEY,
++  ts          REAL    NOT NULL,
++  speaker     TEXT    NOT NULL,
++  source      TEXT    NOT NULL,
++  kind        TEXT    NOT NULL,
++  text        TEXT    NOT NULL
++);
++CREATE INDEX IF NOT EXISTS idx_conversation_ts ON conversation(ts);
+ """
+ 
+ 
+@@ -72,6 +89,51 @@ class MemoryStore:
+             return None
+         return [r[0] for r in rows]
+ 
++    def add_turn(self, speaker: str, text: str, source: str = "", kind: str = "",
++                 ts: float | None = None) -> bool:
++        """Append one turn of the conversation. False if it could not be
++        written; the caller carries on, she just will not remember it."""
++        if self.db is None or not text:
++            return False
++        try:
++            self.db.execute(
++                "INSERT INTO conversation (ts, speaker, source, kind, text) "
++                "VALUES (?, ?, ?, ?, ?)",
++                (time.time() if ts is None else ts, speaker, source, kind, text),
++            )
++            self.db.commit()
++        except sqlite3.Error as e:
++            log.error("conversation write failed: %s", e)
++            return False
++        return True
++
++    def recent_turns(self, limit: int) -> list[Turn] | None:
++        """The last `limit` turns, oldest first. None if the read failed."""
++        if self.db is None:
++            return None
++        if limit <= 0:
++            return []
++        try:
++            rows = self.db.execute(
++                "SELECT ts, speaker, source, kind, text FROM conversation "
++                "ORDER BY id DESC LIMIT ?",
++                (limit,),
++            ).fetchall()
++        except sqlite3.Error as e:
++            log.error("conversation read failed: %s", e)
++            return None
++        return [Turn(*r) for r in reversed(rows)]
++
++    def conversation_counts(self) -> dict:
++        if self.db is None:
++            return {"turns": 0, "last_ts": None}
++        try:
++            turns, last = self.db.execute(
++                "SELECT COUNT(*), MAX(ts) FROM conversation").fetchone()
++        except sqlite3.Error:
++            return {"turns": 0, "last_ts": None}
++        return {"turns": turns, "last_ts": last}
++
+     def counts(self) -> dict:
+         if self.db is None:
+             return {"total": 0, "core": 0}
+diff --git a/pyproject.toml b/pyproject.toml
+index 0d47f05..a6f7fba 100644
+--- a/pyproject.toml
++++ b/pyproject.toml
+@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
+ 
+ [project]
+ name = "kerfur-core"
+-version = "0.2.0"
++version = "0.3.0"
+ description = "Kerfur's mind as a standalone service: affect, memory, context and consciousness. No ROS."
+ readme = "README.md"
+ requires-python = ">=3.11"
+diff --git a/tests/test_history.py b/tests/test_history.py
+new file mode 100644
+index 0000000..67c5db2
+--- /dev/null
++++ b/tests/test_history.py
+@@ -0,0 +1,261 @@
++import sqlite3
++import time
++
++import pytest
++from fastapi.testclient import TestClient
++
++from kerfur_core.affect import AffectEngine
++from kerfur_core.context import ContextAssembler
++from kerfur_core.history import HEADER, Turn, format_history, humanize
++from kerfur_core.server import create_app
++from kerfur_core.store import MemoryStore
++
++from conftest import FakeGateway
++from test_server import until
++
++NOW = 1_000_000.0
++
++
++def other(text, ago, source="head", kind="address"):
++    return Turn(NOW - ago, "other", source, kind, text)
++
++
++def kerfur(text, ago):
++    return Turn(NOW - ago, "kerfur", "", "lucid", text)
++
++
++# ----------------------------------------------------------------------
++# Formatting
++# ----------------------------------------------------------------------
++
++def test_block_lists_turns_oldest_first_with_who_said_what():
++    body, kept = format_history(
++        [other("hello", 60), kerfur("mrrp.", 58),
++         other("doorbell rang", 20, source="home_assistant", kind="event")],
++        NOW, max_tokens=100, gap_sec=1800)
++    assert kept == 3
++    assert body.splitlines() == [
++        HEADER,
++        "[address via head] hello",
++        "Kerfur: mrrp.",
++        "[event via home_assistant] doorbell rang",
++    ]
++
++
++def test_nothing_said_yet_gives_no_block_at_all():
++    assert format_history([], NOW, 100, 1800) == ("", 0)
++
++
++def test_long_pauses_are_spelled_out_between_turns_and_before_now():
++    body, _ = format_history(
++        [other("good night", 3 * 3600 + 7200), kerfur("sleep well.", 3 * 3600 + 7190),
++         other("morning", 7200), kerfur("mrrp.", 7190)],
++        NOW, 100, gap_sec=1800)
++    assert body.splitlines()[1:] == [
++        "[address via head] good night",
++        "Kerfur: sleep well.",
++        "(about 3 hours pass)",
++        "[address via head] morning",
++        "Kerfur: mrrp.",
++        "(that was about 2 hours ago)",
++    ]
++
++
++def test_a_quick_exchange_gets_no_pause_lines():
++    body, _ = format_history([other("hi", 30), kerfur("hi.", 28)], NOW, 100, 1800)
++    assert "pass)" not in body and "ago)" not in body
++
++
++def test_budget_drops_the_oldest_whole_turns_never_part_of_one():
++    turns = [other("one two three four five", 50), kerfur("six seven eight", 40),
++             other("nine ten", 30), kerfur("eleven", 20)]
++    body, kept = format_history(turns, NOW, max_tokens=11, gap_sec=1800)
++    # Newest first: "Kerfur: eleven" (2) + "[address via head] nine ten" (5)
++    # + "Kerfur: six seven eight" (4) = 11. The oldest (8 more) does not fit.
++    assert kept == 3
++    assert "one two three" not in body
++    assert body.splitlines()[1] == "Kerfur: six seven eight"
++
++
++def test_a_single_turn_over_budget_is_left_out_not_truncated():
++    assert format_history([other("word " * 50, 10)], NOW, 10, 1800) == ("", 0)
++
++
++@pytest.mark.parametrize("seconds, text", [
++    (40, "about a minute"), (600, "about 10 minutes"), (5400, "about 2 hours"),
++    (20 * 3600, "about 20 hours"), (3 * 86400, "about 3 days"),
++])
++def test_humanize(seconds, text):
++    assert humanize(seconds) == text
++
++
++# ----------------------------------------------------------------------
++# Store
++# ----------------------------------------------------------------------
++
++def test_turns_round_trip_oldest_first_and_limit_keeps_the_newest(tmp_path):
++    store = MemoryStore(tmp_path / "memory.db")
++    for i in range(5):
++        assert store.add_turn("other", f"line {i}", source="head", kind="address", ts=float(i))
++    turns = store.recent_turns(3)
++    assert [t.text for t in turns] == ["line 2", "line 3", "line 4"]
++    assert turns[0] == Turn(2.0, "other", "head", "address", "line 2")
++    assert store.conversation_counts() == {"turns": 5, "last_ts": 4.0}
++    assert store.recent_turns(0) == []
++
++
++def test_an_existing_database_without_the_table_gains_it(tmp_path):
++    path = tmp_path / "memory.db"
++    db = sqlite3.connect(str(path))
++    db.execute("CREATE TABLE memory (id INTEGER PRIMARY KEY, ts INTEGER NOT NULL, "
++               "kind TEXT NOT NULL, subject TEXT, text TEXT NOT NULL, salience REAL NOT NULL, "
++               "tier INTEGER NOT NULL, last_seen INTEGER NOT NULL)")
++    db.execute("INSERT INTO memory VALUES (1, 1, 'fact', NULL, 'Rain built her', 0.9, 1, 1)")
++    db.commit()
++    db.close()
++    store = MemoryStore(path)
++    assert store.core_rows() == ["Rain built her"]        # old data untouched
++    assert store.add_turn("other", "hello", source="head", kind="address")
++    assert len(store.recent_turns(10)) == 1
++
++
++def test_store_failures_are_soft(tmp_path):
++    store = MemoryStore(tmp_path / "memory.db")
++    assert store.add_turn("other", "") is False            # nothing to record
++    store.close()
++    assert store.add_turn("other", "hello") is False
++    assert store.recent_turns(5) is None
++    assert store.conversation_counts() == {"turns": 0, "last_ts": None}
++
++
++# ----------------------------------------------------------------------
++# Prompt slot
++# ----------------------------------------------------------------------
++
++def make_ctx(home, **kw):
++    store = MemoryStore(home / "memory.db")
++    return ContextAssembler(home / "persona", store, AffectEngine(), **kw), store
++
++
++def test_history_sits_in_the_suffix_between_state_and_trigger(home):
++    ctx, store = make_ctx(home)
++    store.add_turn("other", "what is your name", source="head", kind="address")
++    store.add_turn("kerfur", "Kerfur.", kind="lucid")
++    out = ctx.assemble("What woke you: [address] and mine?")
++    assert "what is your name" not in out.cacheable_prefix
++    s = out.volatile_suffix
++    assert s.index("Current state:") < s.index(HEADER) < s.index("Kerfur: Kerfur.") \
++        < s.index("What woke you:")
++    assert len(out.slot_hashes) == 5 and out.slot_tokens[4] > 0
++    assert out.degraded is False
++    assert ctx.last_history_turns == 2
++
++
++def test_no_history_leaves_the_prompt_exactly_as_before(home):
++    ctx, _ = make_ctx(home)
++    out = ctx.assemble("What woke you: [address] hi")
++    assert HEADER not in out.volatile_suffix
++    assert out.volatile_suffix.count("\n\n") == 1         # state, then trigger
++    assert out.degraded is False
++
++
++def test_history_can_be_switched_off(home):
++    ctx, store = make_ctx(home, history_max_turns=0)
++    store.add_turn("other", "remember this", source="head", kind="address")
++    assert "remember this" not in ctx.assemble("x").volatile_suffix
++
++
++def test_unreadable_history_degrades_but_still_builds_a_prompt(home, monkeypatch):
++    ctx, store = make_ctx(home)
++    monkeypatch.setattr(store, "recent_turns", lambda limit: None)
++    out = ctx.assemble("What woke you: [address] hi")
++    assert out.degraded is True
++    assert "What woke you: [address] hi" in out.volatile_suffix
++
++
++# ----------------------------------------------------------------------
++# End to end
++# ----------------------------------------------------------------------
++
++def test_second_message_sees_the_first_exchange(cfg):
++    gw = FakeGateway()
++    with TestClient(create_app(cfg, gateway=gw)) as client:
++        with client.websocket_connect("/ws") as ws:
++            ws.send_json({"type": "hello", "id": "head", "kind": "robot"})
++            ws.send_json({"type": "address", "text": "my name is Rain"})
++            until(ws, "say")
++            ws.send_json({"type": "address", "text": "what is my name?"})
++            until(ws, "say")
++        status = client.get("/status").json()
++    first, second = gw.seen[0][1], gw.seen[1][1]
++    assert HEADER not in first                              # nothing before it
++    assert "[address via head] my name is Rain" in second
++    assert "Kerfur: mrrp." in second
++    # The current message is the trigger, not a history line.
++    assert "[address via head] what is my name?" not in second
++    assert "What woke you: [address] what is my name?" in second
++    assert status["conversation"]["turns"] == 4
++    assert status["conversation"]["in_last_prompt"] == 2
++
++
++def test_it_is_one_conversation_across_peripherals(cfg):
++    gw = FakeGateway()
++    with TestClient(create_app(cfg, gateway=gw)) as client:
++        with client.websocket_connect("/ws") as robot, client.websocket_connect("/ws") as web:
++            robot.send_json({"type": "hello", "id": "head", "kind": "robot"})
++            web.send_json({"type": "hello", "id": "browser", "kind": "web"})
++            robot.send_json({"type": "address", "text": "said on the robot"})
++            until(robot, "say")
++            web.send_json({"type": "address", "text": "typed in the browser"})
++            until(web, "say")
++    assert "[address via head] said on the robot" in gw.seen[1][1]
++
++
++def test_history_survives_a_restart(cfg):
++    gw = FakeGateway()
++    with TestClient(create_app(cfg, gateway=gw)) as client:
++        with client.websocket_connect("/ws") as ws:
++            ws.send_json({"type": "address", "text": "before the restart"})
++            until(ws, "say")
++    gw2 = FakeGateway()
++    with TestClient(create_app(cfg, gateway=gw2)) as client:
++        with client.websocket_connect("/ws") as ws:
++            ws.send_json({"type": "address", "text": "after the restart"})
++            until(ws, "say")
++    assert "before the restart" in gw2.seen[0][1]
++    assert "Kerfur: mrrp." in gw2.seen[0][1]
++
++
++def test_what_she_heard_is_kept_even_when_she_cannot_answer(cfg):
++    gw = FakeGateway(error=TimeoutError("timed out"))
++    with TestClient(create_app(cfg, gateway=gw)) as client:
++        with client.websocket_connect("/ws") as ws:
++            ws.send_json({"type": "address", "text": "are you there?"})
++            until(ws, "quiet")
++            gw.error = None
++            ws.send_json({"type": "address", "text": "hello again"})
++            until(ws, "say")
++        turns = client.get("/status").json()["conversation"]["turns"]
++    assert "are you there?" in gw.seen[1][1]
++    assert turns == 3                                       # two heard, one said
++
++
++def test_other_wake_triggers_are_part_of_the_history_too(cfg):
++    gw = FakeGateway()
++    with TestClient(create_app(cfg, gateway=gw)) as client:
++        with client.websocket_connect("/ws") as ws:
++            ws.send_json({"type": "wake", "trigger_type": "event",
++                          "content": "doorbell rang", "source": "home_assistant"})
++            until(ws, "say")
++            ws.send_json({"type": "address", "text": "who was that?"})
++            until(ws, "say")
++    assert "[event via home_assistant] doorbell rang" in gw.seen[1][1]
++
++
++def test_an_empty_reply_is_not_recorded_as_something_she_said(cfg):
++    gw = FakeGateway(reply={"utterance": "", "pleasure": 0.0})
++    with TestClient(create_app(cfg, gateway=gw)) as client:
++        with client.websocket_connect("/ws") as ws:
++            ws.send_json({"type": "address", "text": "hm"})
++            time.sleep(0.3)
++        assert client.get("/status").json()["conversation"]["turns"] == 1
+-- 
+2.43.0
+
