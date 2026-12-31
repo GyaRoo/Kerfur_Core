@@ -81,6 +81,36 @@ runs on the same box.
 
 `systemd/kerfur-core.service` is an example unit.
 
+## Conversation history
+
+Every wake is recorded as a turn from someone else, and every reply as a turn
+of hers, in the `conversation` table of `memory.db`. The most recent turns go
+into the prompt between her current state and the new trigger:
+
+```
+Recent conversation, oldest first. Lines starting "Kerfur:" are what you said.
+[address via head] good night
+Kerfur: sleep well.
+(about 8 hours pass)
+[address via browser] morning
+```
+
+- It is one stream: turns from the robot and from a browser are the same
+  conversation. The name after `via` is the peripheral's id.
+- `history_max_turns` and `history_max_tokens` bound it. Whole turns are
+  dropped from the oldest end; a turn is never cut.
+- A pause longer than `history_gap_sec` is spelled out.
+- What she heard is recorded even when she could not answer.
+- Nothing is ever deleted from the table. It is plain text and small; the
+  memory write path (not built yet) is what will eventually digest it.
+- An older `memory.db` gains the table on first start. No migration step.
+
+`/status` shows the turn count under `conversation`. To read it directly:
+
+```
+sqlite3 ~/.kerfur/memory.db "SELECT datetime(ts,'unixepoch','localtime'), speaker, source, text FROM conversation ORDER BY id DESC LIMIT 20"
+```
+
 ## Shutdown
 
 The core is meant to stay on. Stopping it goes through one sequence
@@ -181,7 +211,6 @@ These map one to one onto the ROS side for a later bridge node:
 
 ## Not in this version
 
-- Conversation history: each wake is single-shot, as it was in ROS.
 - Automatic memory writes: tier-1 rows are still inserted by hand.
 - Mood (the slow layer), the appraisal table and LLM interpretation.
 - The face and blabber score: `say` carries text only, so a browser gets chat

@@ -43,6 +43,11 @@ class Config:
     core_reload_sec: float = 30.0    # how often tier-1 rows are re-read
     log_full_prompt: bool = False
 
+    # --- conversation history ---
+    history_max_turns: int = 20      # most turns put in the prompt; 0 switches history off
+    history_max_tokens: int = 600    # budget for the history block (whole turns only)
+    history_gap_sec: float = 1800.0  # a pause longer than this is spelled out in the prompt
+
     # --- affect ---
     tick_rate_hz: float = 10.0       # decay step and state broadcast rate
     decay_tau_sec: float = 25.0      # seconds for a mood to fall to ~37%

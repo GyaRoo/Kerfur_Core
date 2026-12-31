@@ -19,6 +19,7 @@ from dataclasses import dataclass
 
 from .affect import AffectEngine, clamp
 from .context import ContextAssembler
+from .history import SPEAKER_KERFUR, SPEAKER_OTHER
 
 log = logging.getLogger("kerfur.consciousness")
 
@@ -76,6 +77,12 @@ class Consciousness:
             # answer might be off.
             log.warning("context degraded (hashes=%s)", "/".join(ctx.slot_hashes))
 
+        # Recorded after the prompt is built (the trigger is already in it as
+        # "What woke you") and before the call, so what she heard is kept
+        # even if she cannot answer.
+        self.context.store.add_turn(SPEAKER_OTHER, content, source=source,
+                                    kind=trigger_type)
+
         user_text = ctx.volatile_suffix + "\n\n" + FORMAT_INSTRUCTION
         try:
             result = await asyncio.to_thread(
@@ -101,6 +108,7 @@ class Consciousness:
         thinking = str(result.get("thinking", "") or "")
         log.info("[thinking: %s]", thinking)
         log.info('Kerfur says: "%s"', utterance)
+        self.context.store.add_turn(SPEAKER_KERFUR, utterance, kind="lucid")
         return Lucid(
             utterance=utterance,
             thinking=thinking,

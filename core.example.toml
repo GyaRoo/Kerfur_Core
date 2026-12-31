@@ -26,6 +26,11 @@ log_full_prompt = false     # true prints every prompt to the log
 [input]
 max_address_chars = 500
 
+[history]
+history_max_turns = 20          # most turns put in the prompt; 0 switches history off
+history_max_tokens = 600        # budget for the history block; whole turns only
+history_gap_sec = 1800.0        # a pause longer than this is spelled out for her
+
 [shutdown]
 state_persist_sec = 30.0        # affect is written to state.json this often
 shutdown_deadline_sec = 30.0    # budget for every step before the backup

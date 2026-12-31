@@ -2,8 +2,12 @@
 existing ~/.kerfur/memory.db opens as is.
 
 Tiers: 1 is always in the prompt (core). 2 is archival, retrieved on demand
-(not built yet). Rows are still inserted by hand; there is no automatic
-write path in this version.
+(not built yet). Memory rows are still inserted by hand; there is no automatic
+write path for them in this version.
+
+The `conversation` table is separate: every turn of the conversation is
+written to it as it happens (see history.py). It is created on first open, so
+an older memory.db gains it without any migration step.
 
 Fails soft: an unopenable store leaves `ok` False and reads return nothing.
 """
@@ -12,7 +16,10 @@ from __future__ import annotations
 
 import logging
 import sqlite3
+import time
 from pathlib import Path
+
+from .history import Turn
 
 log = logging.getLogger("kerfur.store")
 
@@ -31,6 +38,16 @@ CREATE TABLE IF NOT EXISTS memory (
   last_seen   INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_memory_tier_sal ON memory(tier, salience DESC);
+
+CREATE TABLE IF NOT EXISTS conversation (
+  id          INTEGER PRIMARY KEY,
+  ts          REAL    NOT NULL,
+  speaker     TEXT    NOT NULL,
+  source      TEXT    NOT NULL,
+  kind        TEXT    NOT NULL,
+  text        TEXT    NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_conversation_ts ON conversation(ts);
 """
 
 
@@ -71,6 +88,51 @@ class MemoryStore:
             log.error("core read failed: %s", e)
             return None
         return [r[0] for r in rows]
+
+    def add_turn(self, speaker: str, text: str, source: str = "", kind: str = "",
+                 ts: float | None = None) -> bool:
+        """Append one turn of the conversation. False if it could not be
+        written; the caller carries on, she just will not remember it."""
+        if self.db is None or not text:
+            return False
+        try:
+            self.db.execute(
+                "INSERT INTO conversation (ts, speaker, source, kind, text) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (time.time() if ts is None else ts, speaker, source, kind, text),
+            )
+            self.db.commit()
+        except sqlite3.Error as e:
+            log.error("conversation write failed: %s", e)
+            return False
+        return True
+
+    def recent_turns(self, limit: int) -> list[Turn] | None:
+        """The last `limit` turns, oldest first. None if the read failed."""
+        if self.db is None:
+            return None
+        if limit <= 0:
+            return []
+        try:
+            rows = self.db.execute(
+                "SELECT ts, speaker, source, kind, text FROM conversation "
+                "ORDER BY id DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        except sqlite3.Error as e:
+            log.error("conversation read failed: %s", e)
+            return None
+        return [Turn(*r) for r in reversed(rows)]
+
+    def conversation_counts(self) -> dict:
+        if self.db is None:
+            return {"turns": 0, "last_ts": None}
+        try:
+            turns, last = self.db.execute(
+                "SELECT COUNT(*), MAX(ts) FROM conversation").fetchone()
+        except sqlite3.Error:
+            return {"turns": 0, "last_ts": None}
+        return {"turns": turns, "last_ts": last}
 
     def counts(self) -> dict:
         if self.db is None:

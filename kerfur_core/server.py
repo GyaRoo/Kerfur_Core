@@ -95,6 +95,9 @@ class Core:
             cfg.persona_dir, self.store, self.affect,
             core_max_tokens=cfg.core_max_tokens,
             log_full_prompt=cfg.log_full_prompt,
+            history_max_turns=cfg.history_max_turns,
+            history_max_tokens=cfg.history_max_tokens,
+            history_gap_sec=cfg.history_gap_sec,
         )
         self.gateway = gateway or Gateway(
             cfg.llm_url, cfg.llm_model, cfg.secrets_file,
@@ -340,6 +343,8 @@ class Core:
             "memory": {"ok": self.store.ok, "path": str(self.store.path),
                        "error": self.store.error, **self.store.counts()},
             "slots": self.context.status(),
+            "conversation": {**self.store.conversation_counts(),
+                             "in_last_prompt": self.context.last_history_turns},
             "last_stop": self.last_stop,
             "shutdown": self.shutdown_report,
             "backup": {"target": self.cfg.backup_target,

@@ -2,11 +2,12 @@
 
 Ported from kerfur_memory/context_server.py. Single owner of prompt text.
 
-Four slots:
+Five slots:
   identity  - who she is (persona/identity.md, cacheable)
   voice     - output contract (persona/voice.md, cacheable)
   core      - tier-1 memory rows (SQLite, cacheable, reloaded on a timer)
   snapshot  - live PAD state (volatile)
+  history   - the recent conversation (SQLite, volatile, read on every call)
 
 The result is split at the cache boundary: cacheable_prefix changes only
 when a file or a core row changes; volatile_suffix changes every call.
@@ -20,12 +21,14 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
 import yaml
 
 from .affect import AffectEngine
+from .history import format_history
 from .store import MemoryStore
 
 log = logging.getLogger("kerfur.context")
@@ -88,12 +91,18 @@ def _cap(text: str, max_tokens: int, slot_name: str) -> tuple[str, bool]:
 
 class ContextAssembler:
     def __init__(self, persona_dir: Path, store: MemoryStore, affect: AffectEngine,
-                 core_max_tokens: int = 500, log_full_prompt: bool = False):
+                 core_max_tokens: int = 500, log_full_prompt: bool = False,
+                 history_max_turns: int = 20, history_max_tokens: int = 600,
+                 history_gap_sec: float = 1800.0):
         self.persona_dir = Path(persona_dir)
         self.store = store
         self.affect = affect
         self.core_max_tokens = core_max_tokens
         self.log_full_prompt = log_full_prompt
+        self.history_max_turns = history_max_turns
+        self.history_max_tokens = history_max_tokens
+        self.history_gap_sec = history_gap_sec
+        self.last_history_turns = 0   # for /status: how many went into the last prompt
 
         self.identity = self._load_slot("identity", default_max=250)
         self.voice = self._load_slot("voice", default_max=150)
@@ -168,6 +177,20 @@ class ContextAssembler:
             f"dominance={s['dominance']:+.2f} mode={s['mode']}"
         )
 
+    def _history(self) -> tuple[str, bool]:
+        """The recent-conversation block and whether it could be read.
+        Empty with ok=True is normal: nobody has spoken to her yet, or
+        history is switched off (history_max_turns = 0)."""
+        if self.history_max_turns <= 0:
+            return "", True
+        turns = self.store.recent_turns(self.history_max_turns)
+        if turns is None:
+            return "", False
+        body, kept = format_history(turns, time.time(), self.history_max_tokens,
+                                    self.history_gap_sec)
+        self.last_history_turns = kept
+        return body, True
+
     def assemble(self, trigger_text: str, agent_result: str = "",
                  pass_type: str = "render") -> Assembled:
         identity_body, t1 = _cap(self.identity.body, self.identity.max_tokens, "identity")
@@ -180,7 +203,10 @@ class ContextAssembler:
         prefix = "\n\n".join(prefix_parts)
 
         snapshot = self._snapshot()
+        history, history_ok = self._history()
         suffix_parts = [snapshot]
+        if history:
+            suffix_parts.append(history)
         if agent_result:
             suffix_parts.append("Facts:\n" + agent_result)
         suffix_parts.append(trigger_text)
@@ -190,10 +216,14 @@ class ContextAssembler:
             cacheable_prefix=prefix,
             volatile_suffix=suffix,
             slot_hashes=[self.identity.hash, self.voice.hash, self.core.hash,
-                         short_hash(snapshot)],
+                         short_hash(snapshot), short_hash(history)],
             slot_tokens=[count_tokens(identity_body), count_tokens(voice_body),
-                         count_tokens(self.core.body), count_tokens(snapshot)],
-            degraded=(not self.identity.ok or not self.voice.ok or truncated),
+                         count_tokens(self.core.body), count_tokens(snapshot),
+                         count_tokens(history)],
+            # A history that could not be read means she answers as if the
+            # conversation never happened; that is worth flagging.
+            degraded=(not self.identity.ok or not self.voice.ok or truncated
+                      or not history_ok),
         )
         log.info("assembled [%s] hashes=%s tokens=%s degraded=%s", pass_type,
                  "/".join(out.slot_hashes), out.slot_tokens, out.degraded)
