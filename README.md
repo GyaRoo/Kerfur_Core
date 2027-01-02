@@ -48,7 +48,8 @@ Everything persistent lives under `~/.kerfur` (override with `KERFUR_HOME`):
 ~/.kerfur/
   core.toml        optional settings; see core.example.toml
   secrets.env      LITELLM_MASTER_KEY=...
-  memory.db        created on first start; an existing one opens as is
+  memory.db        created on first start; an existing one opens as is and
+                   gains new tables, columns and the search index on its own
   state.json       affect between runs (written by the service)
   shutdown.json    clean-shutdown marker (written by the service)
   backup.json      result of the last backup
@@ -101,8 +102,8 @@ Kerfur: sleep well.
   dropped from the oldest end; a turn is never cut.
 - A pause longer than `history_gap_sec` is spelled out.
 - What she heard is recorded even when she could not answer.
-- Nothing is ever deleted from the table. It is plain text and small; the
-  memory write path (not built yet) is what will eventually digest it.
+- Nothing is ever deleted from the table. It is plain text and small. The
+  memory writer reads it but leaves it in place.
 - An older `memory.db` gains the table on first start. No migration step.
 
 `/status` shows the turn count under `conversation`. To read it directly:
@@ -110,6 +111,60 @@ Kerfur: sleep well.
 ```
 sqlite3 ~/.kerfur/memory.db "SELECT datetime(ts,'unixepoch','localtime'), speaker, source, text FROM conversation ORDER BY id DESC LIMIT 20"
 ```
+
+## Long-term memory
+
+Conversation history is her short-term memory. Two more pieces carry things
+past it.
+
+**The memory writer** (`kerfur_core/memory.py`) turns conversation into
+memories, in batches:
+
+- A cursor in `memory.db` marks the last conversation row already read.
+- A batch runs when nobody has spoken for `memory_quiet_sec` (5 minutes) and
+  at least `memory_min_turns` (6) turns are unread. Fewer turns are still
+  read once the oldest is `memory_max_wait_sec` (1 hour) old, so a lone
+  "please remember X" does not sit unread for days.
+- One model call per batch. It returns short, self-contained sentences,
+  each with a kind (`fact`, `preference`, `event`, `request`) and a salience.
+- They are written to tier 2 with `origin = 'auto'`, and the cursor moves,
+  in one transaction.
+- It only ever adds. It never edits or deletes a memory, and nothing it
+  writes enters core memory (tier 1).
+- A failed call writes nothing and leaves the cursor; the same turns are
+  tried again after `memory_retry_sec`. A batch in flight is cancelled at
+  shutdown for the same reason: no model calls there.
+- The extraction uses `memory_model` if set, otherwise `llm_model`. Point it
+  at a cheaper or local alias in LiteLLM when one exists.
+
+**Recall** (`kerfur_core/context.py`) is the reader. On every wake the words
+of what woke her are searched against tier 2 (SQLite FTS5), and up to
+`recall_max_items` matches go into the prompt:
+
+```
+Things you remember that may bear on this:
+- Rain's favourite filament is PETG.
+```
+
+Core memory (tier 1) is always in the prompt and is not searched. Rows typed
+in by hand are indexed too.
+
+Looking at it and correcting it:
+
+```
+kerfurmemory                 # newest automatic memories
+kerfurmemory list --all      # hand-written rows and core memory too
+kerfurmemory run             # read the unread conversation now
+kerfurmemory forget 12       # delete a memory by id
+```
+
+`/status` has `memory_writer` (cursor, unread turns, last result) and
+`recall` (which memory ids went into the last prompt).
+
+Limits: recall matches on words, not meaning, so "my printer" will not find
+a memory that only says "the Voron". Nothing merges near-duplicates or
+resolves contradictions; a newer memory simply sits beside the older one.
+There is no review step and no promotion to core memory yet.
 
 ## Shutdown
 
@@ -211,7 +266,7 @@ These map one to one onto the ROS side for a later bridge node:
 
 ## Not in this version
 
-- Automatic memory writes: tier-1 rows are still inserted by hand.
+- Promotion to core memory: tier-1 rows are still inserted by hand.
 - Mood (the slow layer), the appraisal table and LLM interpretation.
 - The face and blabber score: `say` carries text only, so a browser gets chat
   but not her face. That is phase B.

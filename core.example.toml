@@ -31,6 +31,23 @@ history_max_turns = 20          # most turns put in the prompt; 0 switches histo
 history_max_tokens = 600        # budget for the history block; whole turns only
 history_gap_sec = 1800.0        # a pause longer than this is spelled out for her
 
+[memory]
+# The memory writer reads the conversation in batches and keeps what matters
+# as tier-2 memories. A batch runs when nobody has spoken for
+# memory_quiet_sec AND at least memory_min_turns are unread.
+memory_min_turns = 6            # 0 switches the writer off
+memory_quiet_sec = 300.0
+memory_max_wait_sec = 3600.0    # fewer than the minimum are still read once this old; 0 = never
+memory_max_batch_turns = 40
+memory_max_per_batch = 8
+memory_retry_sec = 300.0
+# memory_model = "kerfur-memory"  # a LiteLLM alias; left out, llm_model is used
+memory_max_tokens = 700
+
+[recall]
+recall_max_items = 5            # tier-2 memories searched into each prompt; 0 switches recall off
+recall_max_tokens = 150
+
 [shutdown]
 state_persist_sec = 30.0        # affect is written to state.json this often
 shutdown_deadline_sec = 30.0    # budget for every step before the backup

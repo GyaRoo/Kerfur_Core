@@ -55,6 +55,7 @@ from .config import Config, load
 from .consciousness import Consciousness
 from .context import ContextAssembler
 from .gateway import Gateway
+from .memory import MemoryWriter
 from .state import MARKER_FILE, STATE_FILE, write_json_atomic
 from .store import MemoryStore
 
@@ -86,7 +87,7 @@ def _num(value) -> float:
 class Core:
     """Everything the service holds. One instance per process."""
 
-    def __init__(self, cfg: Config, gateway=None):
+    def __init__(self, cfg: Config, gateway=None, memory_gateway=None):
         self.cfg = cfg
         self.started_ts = time.time()
         self.affect = AffectEngine(cfg.decay_tau_sec, cfg.initial_mode)
@@ -98,6 +99,8 @@ class Core:
             history_max_turns=cfg.history_max_turns,
             history_max_tokens=cfg.history_max_tokens,
             history_gap_sec=cfg.history_gap_sec,
+            recall_max_items=cfg.recall_max_items,
+            recall_max_tokens=cfg.recall_max_tokens,
         )
         self.gateway = gateway or Gateway(
             cfg.llm_url, cfg.llm_model, cfg.secrets_file,
@@ -106,6 +109,23 @@ class Core:
         self.consciousness = Consciousness(
             self.context, self.affect, self.gateway, max_nudge=cfg.max_llm_nudge
         )
+        # The memory writer has its own gateway: its own model alias and a
+        # larger reply budget. When a test injects only `gateway`, the
+        # writer stays off rather than borrow a stand-in meant for replies.
+        if memory_gateway is None and gateway is None:
+            memory_gateway = Gateway(
+                cfg.llm_url, cfg.memory_model or cfg.llm_model, cfg.secrets_file,
+                timeout_sec=cfg.llm_timeout_sec, max_tokens=cfg.memory_max_tokens,
+            )
+        self.memory_gateway = memory_gateway
+        self.memory = MemoryWriter(
+            self.store, memory_gateway,
+            min_turns=cfg.memory_min_turns, quiet_sec=cfg.memory_quiet_sec,
+            max_wait_sec=cfg.memory_max_wait_sec,
+            max_batch_turns=cfg.memory_max_batch_turns,
+            max_per_batch=cfg.memory_max_per_batch, retry_sec=cfg.memory_retry_sec,
+        )
+        self.memory_task: asyncio.Task | None = None
         self.peripherals: dict[WebSocket, Peripheral] = {}
         # One wake at a time: a second trigger waits for the first reply.
         self.wake_lock = asyncio.Lock()
@@ -156,6 +176,7 @@ class Core:
         last = time.monotonic()
         next_reload = last + self.cfg.core_reload_sec
         next_persist = last + self.cfg.state_persist_sec
+        next_memory = last + self.cfg.memory_check_sec
         while True:
             await asyncio.sleep(period)
             now = time.monotonic()
@@ -181,6 +202,13 @@ class Core:
                     shutdown.persist_affect(self)
                 except OSError as e:
                     log.error("affect persist failed: %s", e)
+
+            if now >= next_memory:
+                next_memory = now + self.cfg.memory_check_sec
+                try:
+                    self.start_memory_batch()
+                except Exception as e:  # never let the writer kill the heartbeat
+                    log.error("memory check failed: %s", e)
 
     # ------------------------------------------------------------------
     # Inbound
@@ -270,6 +298,25 @@ class Core:
         })
 
     # ------------------------------------------------------------------
+    # Memory writer
+    # ------------------------------------------------------------------
+
+    def start_memory_batch(self, force: bool = False) -> str:
+        """Start a memory batch in the background if one is due (or if
+        forced). Returns why it started, or "" if it did not.
+
+        It never runs while she is mid-reply or shutting down: a wake takes
+        priority over bookkeeping, and shutdown makes no model calls.
+        """
+        if self.wake_state != "awake" or self.wake_tasks or self.memory.running:
+            return ""
+        reason = "manual" if force else self.memory.due()
+        if not reason or not self.memory.enabled:
+            return ""
+        self.memory_task = asyncio.create_task(self.memory.run(reason))
+        return reason
+
+    # ------------------------------------------------------------------
     # Shutdown
     # ------------------------------------------------------------------
 
@@ -341,7 +388,10 @@ class Core:
             "gateway": self.gateway.status() if hasattr(self.gateway, "status") else {},
             "wakes": self.wakes,
             "memory": {"ok": self.store.ok, "path": str(self.store.path),
-                       "error": self.store.error, **self.store.counts()},
+                       "error": self.store.error, **self.store.counts(),
+                       "search": self.store.fts},
+            "memory_writer": self.memory.status(),
+            "recall": {"in_last_prompt": self.context.last_recall},
             "slots": self.context.status(),
             "conversation": {**self.store.conversation_counts(),
                              "in_last_prompt": self.context.last_history_turns},
@@ -352,14 +402,16 @@ class Core:
         }
 
 
-def create_app(cfg: Config | None = None, gateway=None, on_exit=None) -> FastAPI:
+def create_app(cfg: Config | None = None, gateway=None, on_exit=None,
+               memory_gateway=None) -> FastAPI:
     """on_exit is called once the shutdown sequence has finished; main()
-    passes the function that stops the server."""
+    passes the function that stops the server. gateway and memory_gateway
+    are for tests: stand-ins for the reply model and the extraction model."""
     cfg = cfg or load()
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        core = Core(cfg, gateway=gateway)
+        core = Core(cfg, gateway=gateway, memory_gateway=memory_gateway)
         app.state.core = core
         core.loop = asyncio.get_running_loop()
         core.on_exit = on_exit
@@ -402,6 +454,22 @@ def create_app(cfg: Config | None = None, gateway=None, on_exit=None) -> FastAPI
         started = core.request_shutdown(mode, reason)
         return JSONResponse({"accepted": started, "mode": core.shutdown_report["mode"]},
                             status_code=202)
+
+    @app.post("/memory/run")
+    async def memory_run(request: Request):
+        """Run a memory batch now, without waiting for the quiet period.
+        Answers when the batch is done."""
+        core: Core = app.state.core
+        client = request.client.host if request.client else ""
+        if cfg.shutdown_local_only and client not in LOOPBACK:
+            return JSONResponse({"ok": False, "detail": "local requests only"},
+                                status_code=403)
+        if not core.memory.enabled:
+            return JSONResponse({"ok": False, "detail": "memory writer is switched off"})
+        if not core.start_memory_batch(force=True):
+            return JSONResponse({"ok": False, "detail": "busy: mid-reply, shutting down, "
+                                                        "or a batch is already running"})
+        return JSONResponse(await core.memory_task)
 
     @app.get("/")
     @app.get("/talk")

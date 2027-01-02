@@ -152,7 +152,8 @@ def test_core_memory_row_reaches_the_prompt_after_reload(cfg):
         status = client.get("/status").json()
     assert "- Rain built her" in gw.seen[0][0]
     assert status["memory"] == {"ok": True, "path": str(cfg.memory_db_path),
-                                "error": "", "total": 1, "core": 1}
+                                "error": "", "total": 1, "core": 1, "auto": 0,
+                                "search": True}
 
 
 def test_status_shape_and_talk_page(cfg):

@@ -146,7 +146,7 @@ def test_history_sits_in_the_suffix_between_state_and_trigger(home):
     s = out.volatile_suffix
     assert s.index("Current state:") < s.index(HEADER) < s.index("Kerfur: Kerfur.") \
         < s.index("What woke you:")
-    assert len(out.slot_hashes) == 5 and out.slot_tokens[4] > 0
+    assert len(out.slot_hashes) == 6 and out.slot_tokens[4] > 0
     assert out.degraded is False
     assert ctx.last_history_turns == 2
 

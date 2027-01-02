@@ -71,7 +71,8 @@ class Consciousness:
     async def wake(self, trigger_type: str, content: str, source: str) -> Lucid | None:
         log.info("woken [%s] from %s: %s", trigger_type, source, content)
 
-        ctx = self.context.assemble(f"What woke you: [{trigger_type}] {content}")
+        ctx = self.context.assemble(f"What woke you: [{trigger_type}] {content}",
+                                    recall_query=content)
         if ctx.degraded:
             # A degraded prompt is still a prompt; the log says why the
             # answer might be off.

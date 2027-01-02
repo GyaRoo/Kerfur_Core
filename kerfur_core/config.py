@@ -48,6 +48,21 @@ class Config:
     history_max_tokens: int = 600    # budget for the history block (whole turns only)
     history_gap_sec: float = 1800.0  # a pause longer than this is spelled out in the prompt
 
+    # --- memory writer (batch extraction from the conversation) ---
+    memory_min_turns: int = 6            # unread turns needed for a batch; 0 switches the writer off
+    memory_quiet_sec: float = 300.0      # nobody has spoken for this long before a batch runs
+    memory_max_wait_sec: float = 3600.0  # fewer turns than the minimum are still read after this; 0 = never
+    memory_max_batch_turns: int = 40     # most turns sent to the model in one batch
+    memory_max_per_batch: int = 8        # most memories kept from one batch
+    memory_retry_sec: float = 300.0      # wait after a failed batch
+    memory_check_sec: float = 15.0       # how often the heartbeat asks whether a batch is due
+    memory_model: str = ""               # LiteLLM alias for extraction; empty = llm_model
+    memory_max_tokens: int = 700         # reply budget for the extraction call
+
+    # --- recall (tier-2 memories searched into the prompt) ---
+    recall_max_items: int = 5            # most memories recalled per wake; 0 switches recall off
+    recall_max_tokens: int = 150         # budget for the recall block (whole rows only)
+
     # --- affect ---
     tick_rate_hz: float = 10.0       # decay step and state broadcast rate
     decay_tau_sec: float = 25.0      # seconds for a mood to fall to ~37%

@@ -114,15 +114,26 @@ async def _notify(core) -> str:
 
 
 async def _drain(core, limit: float) -> str:
+    # A memory batch is a model call, and there are none during shutdown.
+    # Cancelling it writes nothing and leaves the cursor, so the same turns
+    # are read again after the next start.
+    batch = getattr(core, "memory_task", None)
+    note = ""
+    if batch is not None and not batch.done():
+        batch.cancel()
+        await asyncio.wait([batch], timeout=1.0)
+        note = ("; memory batch cancelled" if batch.cancelled()
+                else "; memory batch did not stop")
+
     tasks = [t for t in core.wake_tasks if not t.done()]
     if not tasks:
-        return "nothing in progress"
+        return "nothing in progress" + note
     done, pending = await asyncio.wait(tasks, timeout=limit)
     for t in pending:
         t.cancel()
     if pending:
         await asyncio.wait(pending, timeout=1.0)
-    return f"{len(done)} finished, {len(pending)} cancelled"
+    return f"{len(done)} finished, {len(pending)} cancelled" + note
 
 
 async def _persist(core) -> str:
