@@ -1,0 +1,1760 @@
+From 3135e4c247aa2df0e9cdc6b2876406620009c2de Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 1 Jan 2027 20:24:18 -0500
+Subject: [PATCH] Long-term memory: batch writer and recall
+
+- memory.py: MemoryWriter reads unread conversation in batches (quiet
+  for memory_quiet_sec and at least memory_min_turns unread, or older
+  than memory_max_wait_sec), one model call per batch, ADD-only into
+  tier 2 with origin 'auto'. Cursor and rows commit in one transaction;
+  a failed or cancelled batch writes nothing and is retried.
+- context.py: recall slot. The trigger's words are searched against
+  tier 2 with FTS5 and the best matches go into the volatile suffix.
+- store.py: origin/src columns, FTS5 index with triggers, meta table for
+  the cursor. An older memory.db migrates on open.
+- server.py: heartbeat starts due batches; POST /memory/run; status.
+- shutdown.py: a batch in flight is cancelled in the drain step.
+- kerfurmemory command: list, run, forget. Version 0.4.0.
+---
+ README.md                    |  63 ++++-
+ core.example.toml            |  17 ++
+ kerfur_core/__init__.py      |   2 +-
+ kerfur_core/config.py        |  15 +
+ kerfur_core/consciousness.py |   3 +-
+ kerfur_core/context.py       |  85 +++++-
+ kerfur_core/memory.py        | 236 ++++++++++++++++
+ kerfur_core/memory_cli.py    | 118 ++++++++
+ kerfur_core/server.py        |  78 +++++-
+ kerfur_core/shutdown.py      |  15 +-
+ kerfur_core/store.py         | 197 ++++++++++++-
+ pyproject.toml               |   3 +-
+ tests/test_history.py        |   2 +-
+ tests/test_memory.py         | 523 +++++++++++++++++++++++++++++++++++
+ tests/test_server.py         |   3 +-
+ 15 files changed, 1331 insertions(+), 29 deletions(-)
+ create mode 100644 kerfur_core/memory.py
+ create mode 100644 kerfur_core/memory_cli.py
+ create mode 100644 tests/test_memory.py
+
+diff --git a/README.md b/README.md
+index 973bcde..7cd2f89 100644
+--- a/README.md
++++ b/README.md
+@@ -48,7 +48,8 @@ Everything persistent lives under `~/.kerfur` (override with `KERFUR_HOME`):
+ ~/.kerfur/
+   core.toml        optional settings; see core.example.toml
+   secrets.env      LITELLM_MASTER_KEY=...
+-  memory.db        created on first start; an existing one opens as is
++  memory.db        created on first start; an existing one opens as is and
++                   gains new tables, columns and the search index on its own
+   state.json       affect between runs (written by the service)
+   shutdown.json    clean-shutdown marker (written by the service)
+   backup.json      result of the last backup
+@@ -101,8 +102,8 @@ Kerfur: sleep well.
+   dropped from the oldest end; a turn is never cut.
+ - A pause longer than `history_gap_sec` is spelled out.
+ - What she heard is recorded even when she could not answer.
+-- Nothing is ever deleted from the table. It is plain text and small; the
+-  memory write path (not built yet) is what will eventually digest it.
++- Nothing is ever deleted from the table. It is plain text and small. The
++  memory writer reads it but leaves it in place.
+ - An older `memory.db` gains the table on first start. No migration step.
+ 
+ `/status` shows the turn count under `conversation`. To read it directly:
+@@ -111,6 +112,60 @@ Kerfur: sleep well.
+ sqlite3 ~/.kerfur/memory.db "SELECT datetime(ts,'unixepoch','localtime'), speaker, source, text FROM conversation ORDER BY id DESC LIMIT 20"
+ ```
+ 
++## Long-term memory
++
++Conversation history is her short-term memory. Two more pieces carry things
++past it.
++
++**The memory writer** (`kerfur_core/memory.py`) turns conversation into
++memories, in batches:
++
++- A cursor in `memory.db` marks the last conversation row already read.
++- A batch runs when nobody has spoken for `memory_quiet_sec` (5 minutes) and
++  at least `memory_min_turns` (6) turns are unread. Fewer turns are still
++  read once the oldest is `memory_max_wait_sec` (1 hour) old, so a lone
++  "please remember X" does not sit unread for days.
++- One model call per batch. It returns short, self-contained sentences,
++  each with a kind (`fact`, `preference`, `event`, `request`) and a salience.
++- They are written to tier 2 with `origin = 'auto'`, and the cursor moves,
++  in one transaction.
++- It only ever adds. It never edits or deletes a memory, and nothing it
++  writes enters core memory (tier 1).
++- A failed call writes nothing and leaves the cursor; the same turns are
++  tried again after `memory_retry_sec`. A batch in flight is cancelled at
++  shutdown for the same reason: no model calls there.
++- The extraction uses `memory_model` if set, otherwise `llm_model`. Point it
++  at a cheaper or local alias in LiteLLM when one exists.
++
++**Recall** (`kerfur_core/context.py`) is the reader. On every wake the words
++of what woke her are searched against tier 2 (SQLite FTS5), and up to
++`recall_max_items` matches go into the prompt:
++
++```
++Things you remember that may bear on this:
++- Rain's favourite filament is PETG.
++```
++
++Core memory (tier 1) is always in the prompt and is not searched. Rows typed
++in by hand are indexed too.
++
++Looking at it and correcting it:
++
++```
++kerfurmemory                 # newest automatic memories
++kerfurmemory list --all      # hand-written rows and core memory too
++kerfurmemory run             # read the unread conversation now
++kerfurmemory forget 12       # delete a memory by id
++```
++
++`/status` has `memory_writer` (cursor, unread turns, last result) and
++`recall` (which memory ids went into the last prompt).
++
++Limits: recall matches on words, not meaning, so "my printer" will not find
++a memory that only says "the Voron". Nothing merges near-duplicates or
++resolves contradictions; a newer memory simply sits beside the older one.
++There is no review step and no promotion to core memory yet.
++
+ ## Shutdown
+ 
+ The core is meant to stay on. Stopping it goes through one sequence
+@@ -211,7 +266,7 @@ These map one to one onto the ROS side for a later bridge node:
+ 
+ ## Not in this version
+ 
+-- Automatic memory writes: tier-1 rows are still inserted by hand.
++- Promotion to core memory: tier-1 rows are still inserted by hand.
+ - Mood (the slow layer), the appraisal table and LLM interpretation.
+ - The face and blabber score: `say` carries text only, so a browser gets chat
+   but not her face. That is phase B.
+diff --git a/core.example.toml b/core.example.toml
+index 3d8354f..63dc80e 100644
+--- a/core.example.toml
++++ b/core.example.toml
+@@ -31,6 +31,23 @@ history_max_turns = 20          # most turns put in the prompt; 0 switches histo
+ history_max_tokens = 600        # budget for the history block; whole turns only
+ history_gap_sec = 1800.0        # a pause longer than this is spelled out for her
+ 
++[memory]
++# The memory writer reads the conversation in batches and keeps what matters
++# as tier-2 memories. A batch runs when nobody has spoken for
++# memory_quiet_sec AND at least memory_min_turns are unread.
++memory_min_turns = 6            # 0 switches the writer off
++memory_quiet_sec = 300.0
++memory_max_wait_sec = 3600.0    # fewer than the minimum are still read once this old; 0 = never
++memory_max_batch_turns = 40
++memory_max_per_batch = 8
++memory_retry_sec = 300.0
++# memory_model = "kerfur-memory"  # a LiteLLM alias; left out, llm_model is used
++memory_max_tokens = 700
++
++[recall]
++recall_max_items = 5            # tier-2 memories searched into each prompt; 0 switches recall off
++recall_max_tokens = 150
++
+ [shutdown]
+ state_persist_sec = 30.0        # affect is written to state.json this often
+ shutdown_deadline_sec = 30.0    # budget for every step before the backup
+diff --git a/kerfur_core/__init__.py b/kerfur_core/__init__.py
+index cfd194a..ff0af14 100644
+--- a/kerfur_core/__init__.py
++++ b/kerfur_core/__init__.py
+@@ -1,3 +1,3 @@
+ """Kerfur core: her mind as a standalone service. No ROS in here."""
+ 
+-__version__ = "0.3.0"
++__version__ = "0.4.0"
+diff --git a/kerfur_core/config.py b/kerfur_core/config.py
+index dd08d80..5adf5fe 100644
+--- a/kerfur_core/config.py
++++ b/kerfur_core/config.py
+@@ -48,6 +48,21 @@ class Config:
+     history_max_tokens: int = 600    # budget for the history block (whole turns only)
+     history_gap_sec: float = 1800.0  # a pause longer than this is spelled out in the prompt
+ 
++    # --- memory writer (batch extraction from the conversation) ---
++    memory_min_turns: int = 6            # unread turns needed for a batch; 0 switches the writer off
++    memory_quiet_sec: float = 300.0      # nobody has spoken for this long before a batch runs
++    memory_max_wait_sec: float = 3600.0  # fewer turns than the minimum are still read after this; 0 = never
++    memory_max_batch_turns: int = 40     # most turns sent to the model in one batch
++    memory_max_per_batch: int = 8        # most memories kept from one batch
++    memory_retry_sec: float = 300.0      # wait after a failed batch
++    memory_check_sec: float = 15.0       # how often the heartbeat asks whether a batch is due
++    memory_model: str = ""               # LiteLLM alias for extraction; empty = llm_model
++    memory_max_tokens: int = 700         # reply budget for the extraction call
++
++    # --- recall (tier-2 memories searched into the prompt) ---
++    recall_max_items: int = 5            # most memories recalled per wake; 0 switches recall off
++    recall_max_tokens: int = 150         # budget for the recall block (whole rows only)
++
+     # --- affect ---
+     tick_rate_hz: float = 10.0       # decay step and state broadcast rate
+     decay_tau_sec: float = 25.0      # seconds for a mood to fall to ~37%
+diff --git a/kerfur_core/consciousness.py b/kerfur_core/consciousness.py
+index b9e7675..bd7922c 100644
+--- a/kerfur_core/consciousness.py
++++ b/kerfur_core/consciousness.py
+@@ -71,7 +71,8 @@ class Consciousness:
+     async def wake(self, trigger_type: str, content: str, source: str) -> Lucid | None:
+         log.info("woken [%s] from %s: %s", trigger_type, source, content)
+ 
+-        ctx = self.context.assemble(f"What woke you: [{trigger_type}] {content}")
++        ctx = self.context.assemble(f"What woke you: [{trigger_type}] {content}",
++                                    recall_query=content)
+         if ctx.degraded:
+             # A degraded prompt is still a prompt; the log says why the
+             # answer might be off.
+diff --git a/kerfur_core/context.py b/kerfur_core/context.py
+index f397747..58dd864 100644
+--- a/kerfur_core/context.py
++++ b/kerfur_core/context.py
+@@ -2,12 +2,14 @@
+ 
+ Ported from kerfur_memory/context_server.py. Single owner of prompt text.
+ 
+-Five slots:
++Six slots:
+   identity  - who she is (persona/identity.md, cacheable)
+   voice     - output contract (persona/voice.md, cacheable)
+   core      - tier-1 memory rows (SQLite, cacheable, reloaded on a timer)
+   snapshot  - live PAD state (volatile)
+   history   - the recent conversation (SQLite, volatile, read on every call)
++  recall    - tier-2 memories that match what woke her (SQLite full-text
++              search, volatile, searched on every call)
+ 
+ The result is split at the cache boundary: cacheable_prefix changes only
+ when a file or a core row changes; volatile_suffix changes every call.
+@@ -21,6 +23,7 @@ from __future__ import annotations
+ 
+ import hashlib
+ import logging
++import re
+ import time
+ from dataclasses import dataclass
+ from pathlib import Path
+@@ -35,6 +38,34 @@ log = logging.getLogger("kerfur.context")
+ 
+ HASH_LEN = 12
+ CORE_HEADER = "What Kerfur remembers:"
++RECALL_HEADER = "Things you remember that may bear on this:"
++
++# Words too common to search on. Not a linguistic list; just enough that
++# "what is my name" searches for "name".
++STOPWORDS = frozenset("""
++a about after again all also am an and any are as at be because been before being
++but by can could did do does doing done for from get got had has have having he her
++here hers him his how i if in into is it its just like me more most my no not now of
++off on once only or other our out over said say she so some such than that the their
++them then there these they this those to too up us very was we were what when where
++which who whom why will with would you your yours kerfur
++""".split())
++MAX_QUERY_TERMS = 12
++
++
++def fts_query(text: str) -> str:
++    """An FTS5 query from free text: the distinctive words, OR-ed together.
++    Every term is quoted, so nothing a person types can be read as query
++    syntax. Returns "" when no word is worth searching for."""
++    terms, seen = [], set()
++    for word in re.findall(r"[^\W_]+", text.lower()):
++        if len(word) < 3 or word in STOPWORDS or word in seen:
++            continue
++        seen.add(word)
++        terms.append(f'"{word}"')
++        if len(terms) >= MAX_QUERY_TERMS:
++            break
++    return " OR ".join(terms)
+ 
+ 
+ @dataclass
+@@ -93,7 +124,8 @@ class ContextAssembler:
+     def __init__(self, persona_dir: Path, store: MemoryStore, affect: AffectEngine,
+                  core_max_tokens: int = 500, log_full_prompt: bool = False,
+                  history_max_turns: int = 20, history_max_tokens: int = 600,
+-                 history_gap_sec: float = 1800.0):
++                 history_gap_sec: float = 1800.0,
++                 recall_max_items: int = 5, recall_max_tokens: int = 150):
+         self.persona_dir = Path(persona_dir)
+         self.store = store
+         self.affect = affect
+@@ -103,6 +135,9 @@ class ContextAssembler:
+         self.history_max_tokens = history_max_tokens
+         self.history_gap_sec = history_gap_sec
+         self.last_history_turns = 0   # for /status: how many went into the last prompt
++        self.recall_max_items = recall_max_items
++        self.recall_max_tokens = recall_max_tokens
++        self.last_recall: list[int] = []   # for /status: memory ids in the last prompt
+ 
+         self.identity = self._load_slot("identity", default_max=250)
+         self.voice = self._load_slot("voice", default_max=150)
+@@ -191,8 +226,43 @@ class ContextAssembler:
+         self.last_history_turns = kept
+         return body, True
+ 
++    def _recall(self, query_text: str) -> tuple[str, bool]:
++        """Tier-2 memories that match `query_text`, as a prompt block, and
++        whether the search could run. Empty with ok=True is normal: nothing
++        matched, or recall is switched off (recall_max_items = 0).
++
++        Ranking: full-text relevance (bm25), weighted so that between two
++        equally good matches the one she was told matters more comes first.
++        Whole rows only, within recall_max_tokens.
++        """
++        self.last_recall = []
++        if self.recall_max_items <= 0 or not query_text:
++            return "", True
++        match = fts_query(query_text)
++        if not match:
++            return "", True
++        # Fetch a few extra so the salience weighting has something to reorder.
++        rows = self.store.search(match, self.recall_max_items * 3)
++        if rows is None:
++            return "", False
++        rows.sort(key=lambda r: r["rank"] * (0.5 + r["salience"]))   # rank is negative
++        lines, used = [], count_tokens(RECALL_HEADER)
++        for r in rows:
++            t = count_tokens(r["text"])
++            if used + t > self.recall_max_tokens:
++                continue
++            lines.append(f"- {r['text']}")
++            self.last_recall.append(r["id"])
++            used += t
++            if len(lines) >= self.recall_max_items:
++                break
++        if not lines:
++            return "", True
++        self.store.touch(self.last_recall)
++        return RECALL_HEADER + "\n" + "\n".join(lines), True
++
+     def assemble(self, trigger_text: str, agent_result: str = "",
+-                 pass_type: str = "render") -> Assembled:
++                 pass_type: str = "render", recall_query: str = "") -> Assembled:
+         identity_body, t1 = _cap(self.identity.body, self.identity.max_tokens, "identity")
+         voice_body, t2 = _cap(self.voice.body, self.voice.max_tokens, "voice")
+         truncated = t1 or t2 or not self.core.ok
+@@ -204,7 +274,10 @@ class ContextAssembler:
+ 
+         snapshot = self._snapshot()
+         history, history_ok = self._history()
++        recall, recall_ok = self._recall(recall_query)
+         suffix_parts = [snapshot]
++        if recall:
++            suffix_parts.append(recall)
+         if history:
+             suffix_parts.append(history)
+         if agent_result:
+@@ -216,14 +289,14 @@ class ContextAssembler:
+             cacheable_prefix=prefix,
+             volatile_suffix=suffix,
+             slot_hashes=[self.identity.hash, self.voice.hash, self.core.hash,
+-                         short_hash(snapshot), short_hash(history)],
++                         short_hash(snapshot), short_hash(history), short_hash(recall)],
+             slot_tokens=[count_tokens(identity_body), count_tokens(voice_body),
+                          count_tokens(self.core.body), count_tokens(snapshot),
+-                         count_tokens(history)],
++                         count_tokens(history), count_tokens(recall)],
+             # A history that could not be read means she answers as if the
+             # conversation never happened; that is worth flagging.
+             degraded=(not self.identity.ok or not self.voice.ok or truncated
+-                      or not history_ok),
++                      or not history_ok or not recall_ok),
+         )
+         log.info("assembled [%s] hashes=%s tokens=%s degraded=%s", pass_type,
+                  "/".join(out.slot_hashes), out.slot_tokens, out.degraded)
+diff --git a/kerfur_core/memory.py b/kerfur_core/memory.py
+new file mode 100644
+index 0000000..5d7456f
+--- /dev/null
++++ b/kerfur_core/memory.py
+@@ -0,0 +1,236 @@
++"""Memory writer: turns conversation into long-term memories, in batches.
++
++Conversation history (history.py) is her short-term memory: the last few
++turns, verbatim, in every prompt. This is the step that keeps what matters
++after those turns have scrolled out of view.
++
++How it works
++  - A cursor in memory.db marks the last conversation row already read.
++  - The heartbeat asks due() every few seconds. A batch is due when the
++    conversation has gone quiet AND there is enough new material, or when
++    something has been waiting too long (see due()).
++  - run() sends the unread turns to a model with an extraction prompt and
++    gets back a list of short, self-contained memories.
++  - They are written to tier 2 with origin 'auto', and the cursor moves,
++    in one transaction. Recall (context.py) is what reads them back.
++
++Rules this file keeps
++  - ADD only. It never edits or deletes an existing memory. A model that
++    rewrites memories is where these systems go wrong.
++  - Tier 2 only. Nothing automatic enters core memory (tier 1).
++  - If the model call fails, nothing is written and the cursor stays, so
++    the same turns are tried again later. Nothing is lost by a restart.
++  - Never during shutdown: the sequence makes no model calls.
++"""
++
++from __future__ import annotations
++
++import asyncio
++import logging
++import time
++
++from .context import fts_query
++from .history import line
++from .store import MemoryStore
++
++log = logging.getLogger("kerfur.memory")
++
++KINDS = ("fact", "preference", "event", "request")
++MAX_TEXT_CHARS = 300
++
++SYSTEM_PROMPT = """You keep the long-term memory of Kerfur, a cat-like robot companion.
++
++You will be shown a stretch of conversation. Lines starting "Kerfur:" are what
++she said. Other lines start with a tag such as [address via head]: the word
++after "via" is only the device the line came from, not a person's name.
++
++Pick out what is worth remembering weeks from now:
++- facts about the people she talks to: names, relationships, work, belongings
++- their preferences, habits and plans
++- things that happened, or were decided
++- anything she was asked to remember ("please remember", "don't forget",
++  "keep in mind"): always keep these
++
++Leave out small talk, greetings, her passing moods, and anything already
++listed under "Already remembered".
++
++Write each memory as one short sentence that makes sense on its own, in the
++third person, naming who it is about when the conversation says who. Do not
++invent details. If nothing is worth keeping, return an empty list.
++
++Respond ONLY with a JSON object, no other text:
++{"memories": [{"text": "...", "kind": "fact|preference|event|request", "salience": 0.5}]}
++salience runs from 0.0 (trivial) to 1.0 (she must never forget this)."""
++
++
++def build_prompt(context_turns, batch_turns, known: list[str]) -> str:
++    parts = []
++    if known:
++        parts.append("Already remembered:\n" + "\n".join(f"- {k}" for k in known))
++    if context_turns:
++        parts.append("Earlier, for context only (already processed):\n"
++                     + "\n".join(line(t) for _, t in context_turns))
++    parts.append("Conversation to process:\n" + "\n".join(line(t) for _, t in batch_turns))
++    return "\n\n".join(parts)
++
++
++def clean(reply, limit: int) -> list[dict] | None:
++    """The model's reply as a list of valid memories. Malformed items are
++    dropped. None if the reply has no "memories" list at all: that is a
++    failed call, not "nothing worth keeping", and the batch is retried."""
++    items = reply.get("memories") if isinstance(reply, dict) else None
++    if not isinstance(items, list):
++        return None
++    out, seen = [], set()
++    for item in items:
++        if not isinstance(item, dict):
++            continue
++        text = " ".join(str(item.get("text") or "").split())
++        if not text or text.lower() in seen:
++            continue
++        seen.add(text.lower())
++        kind = str(item.get("kind") or "fact").strip().lower()
++        try:
++            salience = float(item.get("salience", 0.5))
++        except (TypeError, ValueError):
++            salience = 0.5
++        if salience != salience:   # NaN
++            salience = 0.5
++        out.append({
++            "text": text[:MAX_TEXT_CHARS],
++            "kind": kind if kind in KINDS else "fact",
++            "salience": max(0.0, min(1.0, salience)),
++        })
++        if len(out) >= limit:
++            break
++    return out
++
++
++class MemoryWriter:
++    def __init__(self, store: MemoryStore, gateway, *,
++                 min_turns: int = 6, quiet_sec: float = 300.0,
++                 max_wait_sec: float = 3600.0, max_batch_turns: int = 40,
++                 context_turns: int = 4, max_per_batch: int = 8,
++                 retry_sec: float = 300.0, known_max: int = 30):
++        self.store = store
++        self.gateway = gateway          # None switches the writer off
++        self.min_turns = min_turns
++        self.quiet_sec = quiet_sec
++        self.max_wait_sec = max_wait_sec
++        self.max_batch_turns = max_batch_turns
++        self.context_turns = context_turns
++        self.max_per_batch = max_per_batch
++        self.retry_sec = retry_sec
++        self.known_max = known_max
++
++        self.running = False
++        self.not_before = 0.0           # time.time() before which no retry
++        # Bookkeeping for /status.
++        self.runs = 0
++        self.failures = 0
++        self.last_run_ts: float | None = None
++        self.last_result = ""
++
++    @property
++    def enabled(self) -> bool:
++        return self.gateway is not None and self.min_turns > 0
++
++    def due(self, now: float | None = None) -> str:
++        """Why a batch should run now, or "" if it should not.
++
++          "enough"   at least min_turns unread and nobody has spoken for
++                     quiet_sec: the normal case.
++          "waiting"  fewer than min_turns, but the oldest unread turn is
++                     older than max_wait_sec. Keeps a lone "please remember
++                     X" from sitting unread for days. max_wait_sec = 0
++                     turns this rule off.
++        """
++        if not self.enabled or self.running or not self.store.ok:
++            return ""
++        now = time.time() if now is None else now
++        if now < self.not_before:
++            return ""
++        unread = self.store.unread()
++        if unread["turns"] == 0:
++            return ""
++        if now - unread["newest_ts"] < self.quiet_sec:
++            return ""   # still talking; wait for a pause
++        if unread["turns"] >= self.min_turns:
++            return "enough"
++        if self.max_wait_sec > 0 and now - unread["oldest_ts"] >= self.max_wait_sec:
++            return "waiting"
++        return ""
++
++    async def run(self, reason: str = "manual") -> dict:
++        """Process one batch. Returns a small report; never raises, except
++        CancelledError when shutdown cancels it (nothing is written then)."""
++        if not self.enabled:
++            return {"ok": False, "detail": "memory writer is switched off"}
++        if self.running:
++            return {"ok": False, "detail": "a batch is already running"}
++        self.running = True
++        try:
++            report = await self._run(reason)
++        finally:
++            self.running = False
++        self.runs += 1
++        self.last_run_ts = time.time()
++        self.last_result = report["detail"]
++        if not report["ok"]:
++            self.failures += 1
++            self.not_before = time.time() + self.retry_sec
++        log.log(logging.INFO if report["ok"] else logging.WARNING,
++                "memory batch (%s): %s", reason, report["detail"])
++        return report
++
++    async def _run(self, reason: str) -> dict:
++        cursor = self.store.cursor()
++        batch = self.store.turns_after(cursor, self.max_batch_turns)
++        if batch is None:
++            return {"ok": False, "detail": "conversation could not be read"}
++        if not batch:
++            return {"ok": True, "detail": "nothing new to read", "added": 0, "turns": 0}
++        first, last = batch[0][0], batch[-1][0]
++        context = self.store.turns_before(cursor, self.context_turns) or []
++
++        # What she already knows, so the model does not hand it back again:
++        # core memory, plus whatever tier-2 rows this conversation touches.
++        known = list(self.store.core_rows() or [])
++        hits = self.store.search(fts_query(" ".join(t.text for _, t in batch)),
++                                 self.known_max) or []
++        known += [h["text"] for h in hits]
++        known = known[: self.known_max]
++
++        user_text = build_prompt(context, batch, known)
++        try:
++            reply = await asyncio.to_thread(self.gateway.call, SYSTEM_PROMPT, user_text)
++        except asyncio.CancelledError:
++            raise
++        except Exception as e:
++            return {"ok": False, "detail": f"model call failed ({type(e).__name__}: {e}); "
++                                           f"{len(batch)} turn(s) kept for a retry"}
++
++        memories = clean(reply, self.max_per_batch)
++        if memories is None:
++            return {"ok": False, "detail": 'model reply had no "memories" list; '
++                                           f"{len(batch)} turn(s) kept for a retry"}
++        added = self.store.commit_memories(memories, first, last)
++        if added is None:
++            return {"ok": False, "detail": "could not write to the store; cursor not moved"}
++        return {"ok": True, "added": added, "turns": len(batch),
++                "detail": f"read {len(batch)} turn(s) (rows {first}-{last}), "
++                          f"kept {added} memor{'y' if added == 1 else 'ies'}"}
++
++    def status(self) -> dict:
++        unread = self.store.unread()
++        return {
++            "enabled": self.enabled,
++            "running": self.running,
++            "cursor": self.store.cursor(),
++            "unread_turns": unread["turns"],
++            "due": self.due(),
++            "runs": self.runs,
++            "failures": self.failures,
++            "last_run_ts": self.last_run_ts,
++            "last_result": self.last_result,
++        }
+diff --git a/kerfur_core/memory_cli.py b/kerfur_core/memory_cli.py
+new file mode 100644
+index 0000000..95368d3
+--- /dev/null
++++ b/kerfur_core/memory_cli.py
+@@ -0,0 +1,118 @@
++"""kerfurmemory: look at, trigger and prune what Kerfur has remembered.
++
++    kerfurmemory                 list the newest automatic memories
++    kerfurmemory list -n 50      more of them
++    kerfurmemory list --all      hand-written rows too, both tiers
++    kerfurmemory run             read the unread conversation now, without
++                                 waiting for the quiet period
++    kerfurmemory forget 12 15    delete memory rows by id
++
++`list` and `forget` open memory.db directly, so they work with the service
++stopped. `run` asks the running service, because the model call is its job.
++"""
++
++from __future__ import annotations
++
++import argparse
++import json
++import sqlite3
++import sys
++import time
++import urllib.error
++import urllib.request
++
++from .config import load
++
++
++def _connect(path, readonly: bool) -> sqlite3.Connection:
++    if not path.exists():
++        sys.exit(f"no memory store at {path}")
++    mode = "ro" if readonly else "rw"
++    return sqlite3.connect(f"file:{path}?mode={mode}", uri=True, timeout=5.0)
++
++
++def cmd_list(cfg, args) -> int:
++    db = _connect(cfg.memory_db_path, readonly=True)
++    where = "" if args.all else "WHERE origin = 'auto'"
++    try:
++        rows = db.execute(
++            f"SELECT id, ts, tier, origin, kind, salience, text FROM memory {where} "
++            "ORDER BY id DESC LIMIT ?", (args.n,)).fetchall()
++    except sqlite3.OperationalError as e:
++        sys.exit(f"cannot read memories ({e}); has the service run since the update?")
++    finally:
++        db.close()
++    if not rows:
++        print("no memories yet" if args.all else "no automatic memories yet")
++        return 0
++    for id_, ts, tier, origin, kind, salience, text in rows:
++        when = time.strftime("%Y-%m-%d %H:%M", time.localtime(ts))
++        tag = "core" if tier == 1 else origin
++        print(f"{id_:>5}  {when}  {tag:<4}  {kind:<10} {salience:.2f}  {text}")
++    return 0
++
++
++def cmd_forget(cfg, args) -> int:
++    db = _connect(cfg.memory_db_path, readonly=False)
++    status = 0
++    try:
++        for id_ in args.ids:
++            row = db.execute("SELECT text FROM memory WHERE id = ?", (id_,)).fetchone()
++            if row is None:
++                print(f"{id_}: no such memory", file=sys.stderr)
++                status = 1
++                continue
++            db.execute("DELETE FROM memory WHERE id = ?", (id_,))
++            db.commit()
++            print(f"{id_}: forgotten: {row[0]}")
++    finally:
++        db.close()
++    return status
++
++
++def cmd_run(cfg, args) -> int:
++    url = (args.url or f"http://127.0.0.1:{cfg.port}").rstrip("/") + "/memory/run"
++    req = urllib.request.Request(url, data=b"{}", method="POST",
++                                 headers={"Content-Type": "application/json"})
++    try:
++        # The batch is a model call; give it the model's timeout and some.
++        with urllib.request.urlopen(req, timeout=cfg.llm_timeout_sec + 15.0) as resp:
++            report = json.loads(resp.read().decode() or "{}")
++    except urllib.error.HTTPError as e:
++        print(f"the core refused: HTTP {e.code} {e.read().decode(errors='replace')}",
++              file=sys.stderr)
++        return 1
++    except (urllib.error.URLError, OSError) as e:
++        print(f"core not reachable at {url} ({getattr(e, 'reason', e)})", file=sys.stderr)
++        return 1
++    print(report.get("detail", report))
++    return 0 if report.get("ok") else 1
++
++
++def main(argv: list[str] | None = None) -> int:
++    ap = argparse.ArgumentParser(
++        prog="kerfurmemory",
++        description="List, trigger and prune Kerfur's automatic memories.")
++    sub = ap.add_subparsers(dest="cmd")
++    p_list = sub.add_parser("list", help="show memories, newest first (the default)")
++    p_list.add_argument("-n", type=int, default=20, help="how many (default 20)")
++    p_list.add_argument("--all", action="store_true",
++                        help="include hand-written rows and core memory")
++    p_run = sub.add_parser("run", help="process the unread conversation now")
++    p_run.add_argument("--url", default="", help="the core's address")
++    p_forget = sub.add_parser("forget", help="delete memory rows by id")
++    p_forget.add_argument("ids", type=int, nargs="+")
++    args = ap.parse_args(argv)
++
++    cfg = load()
++    if args.cmd == "run":
++        return cmd_run(cfg, args)
++    if args.cmd == "forget":
++        return cmd_forget(cfg, args)
++    if args.cmd is None:
++        args = p_list.parse_args([])
++    return cmd_list(cfg, args)
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+diff --git a/kerfur_core/server.py b/kerfur_core/server.py
+index 75967e2..b54f6d7 100644
+--- a/kerfur_core/server.py
++++ b/kerfur_core/server.py
+@@ -55,6 +55,7 @@ from .config import Config, load
+ from .consciousness import Consciousness
+ from .context import ContextAssembler
+ from .gateway import Gateway
++from .memory import MemoryWriter
+ from .state import MARKER_FILE, STATE_FILE, write_json_atomic
+ from .store import MemoryStore
+ 
+@@ -86,7 +87,7 @@ def _num(value) -> float:
+ class Core:
+     """Everything the service holds. One instance per process."""
+ 
+-    def __init__(self, cfg: Config, gateway=None):
++    def __init__(self, cfg: Config, gateway=None, memory_gateway=None):
+         self.cfg = cfg
+         self.started_ts = time.time()
+         self.affect = AffectEngine(cfg.decay_tau_sec, cfg.initial_mode)
+@@ -98,6 +99,8 @@ class Core:
+             history_max_turns=cfg.history_max_turns,
+             history_max_tokens=cfg.history_max_tokens,
+             history_gap_sec=cfg.history_gap_sec,
++            recall_max_items=cfg.recall_max_items,
++            recall_max_tokens=cfg.recall_max_tokens,
+         )
+         self.gateway = gateway or Gateway(
+             cfg.llm_url, cfg.llm_model, cfg.secrets_file,
+@@ -106,6 +109,23 @@ class Core:
+         self.consciousness = Consciousness(
+             self.context, self.affect, self.gateway, max_nudge=cfg.max_llm_nudge
+         )
++        # The memory writer has its own gateway: its own model alias and a
++        # larger reply budget. When a test injects only `gateway`, the
++        # writer stays off rather than borrow a stand-in meant for replies.
++        if memory_gateway is None and gateway is None:
++            memory_gateway = Gateway(
++                cfg.llm_url, cfg.memory_model or cfg.llm_model, cfg.secrets_file,
++                timeout_sec=cfg.llm_timeout_sec, max_tokens=cfg.memory_max_tokens,
++            )
++        self.memory_gateway = memory_gateway
++        self.memory = MemoryWriter(
++            self.store, memory_gateway,
++            min_turns=cfg.memory_min_turns, quiet_sec=cfg.memory_quiet_sec,
++            max_wait_sec=cfg.memory_max_wait_sec,
++            max_batch_turns=cfg.memory_max_batch_turns,
++            max_per_batch=cfg.memory_max_per_batch, retry_sec=cfg.memory_retry_sec,
++        )
++        self.memory_task: asyncio.Task | None = None
+         self.peripherals: dict[WebSocket, Peripheral] = {}
+         # One wake at a time: a second trigger waits for the first reply.
+         self.wake_lock = asyncio.Lock()
+@@ -156,6 +176,7 @@ class Core:
+         last = time.monotonic()
+         next_reload = last + self.cfg.core_reload_sec
+         next_persist = last + self.cfg.state_persist_sec
++        next_memory = last + self.cfg.memory_check_sec
+         while True:
+             await asyncio.sleep(period)
+             now = time.monotonic()
+@@ -182,6 +203,13 @@ class Core:
+                 except OSError as e:
+                     log.error("affect persist failed: %s", e)
+ 
++            if now >= next_memory:
++                next_memory = now + self.cfg.memory_check_sec
++                try:
++                    self.start_memory_batch()
++                except Exception as e:  # never let the writer kill the heartbeat
++                    log.error("memory check failed: %s", e)
++
+     # ------------------------------------------------------------------
+     # Inbound
+     # ------------------------------------------------------------------
+@@ -269,6 +297,25 @@ class Core:
+             "dominance": lucid.dominance,
+         })
+ 
++    # ------------------------------------------------------------------
++    # Memory writer
++    # ------------------------------------------------------------------
++
++    def start_memory_batch(self, force: bool = False) -> str:
++        """Start a memory batch in the background if one is due (or if
++        forced). Returns why it started, or "" if it did not.
++
++        It never runs while she is mid-reply or shutting down: a wake takes
++        priority over bookkeeping, and shutdown makes no model calls.
++        """
++        if self.wake_state != "awake" or self.wake_tasks or self.memory.running:
++            return ""
++        reason = "manual" if force else self.memory.due()
++        if not reason or not self.memory.enabled:
++            return ""
++        self.memory_task = asyncio.create_task(self.memory.run(reason))
++        return reason
++
+     # ------------------------------------------------------------------
+     # Shutdown
+     # ------------------------------------------------------------------
+@@ -341,7 +388,10 @@ class Core:
+             "gateway": self.gateway.status() if hasattr(self.gateway, "status") else {},
+             "wakes": self.wakes,
+             "memory": {"ok": self.store.ok, "path": str(self.store.path),
+-                       "error": self.store.error, **self.store.counts()},
++                       "error": self.store.error, **self.store.counts(),
++                       "search": self.store.fts},
++            "memory_writer": self.memory.status(),
++            "recall": {"in_last_prompt": self.context.last_recall},
+             "slots": self.context.status(),
+             "conversation": {**self.store.conversation_counts(),
+                              "in_last_prompt": self.context.last_history_turns},
+@@ -352,14 +402,16 @@ class Core:
+         }
+ 
+ 
+-def create_app(cfg: Config | None = None, gateway=None, on_exit=None) -> FastAPI:
++def create_app(cfg: Config | None = None, gateway=None, on_exit=None,
++               memory_gateway=None) -> FastAPI:
+     """on_exit is called once the shutdown sequence has finished; main()
+-    passes the function that stops the server."""
++    passes the function that stops the server. gateway and memory_gateway
++    are for tests: stand-ins for the reply model and the extraction model."""
+     cfg = cfg or load()
+ 
+     @asynccontextmanager
+     async def lifespan(app: FastAPI):
+-        core = Core(cfg, gateway=gateway)
++        core = Core(cfg, gateway=gateway, memory_gateway=memory_gateway)
+         app.state.core = core
+         core.loop = asyncio.get_running_loop()
+         core.on_exit = on_exit
+@@ -403,6 +455,22 @@ def create_app(cfg: Config | None = None, gateway=None, on_exit=None) -> FastAPI
+         return JSONResponse({"accepted": started, "mode": core.shutdown_report["mode"]},
+                             status_code=202)
+ 
++    @app.post("/memory/run")
++    async def memory_run(request: Request):
++        """Run a memory batch now, without waiting for the quiet period.
++        Answers when the batch is done."""
++        core: Core = app.state.core
++        client = request.client.host if request.client else ""
++        if cfg.shutdown_local_only and client not in LOOPBACK:
++            return JSONResponse({"ok": False, "detail": "local requests only"},
++                                status_code=403)
++        if not core.memory.enabled:
++            return JSONResponse({"ok": False, "detail": "memory writer is switched off"})
++        if not core.start_memory_batch(force=True):
++            return JSONResponse({"ok": False, "detail": "busy: mid-reply, shutting down, "
++                                                        "or a batch is already running"})
++        return JSONResponse(await core.memory_task)
++
+     @app.get("/")
+     @app.get("/talk")
+     def talk():
+diff --git a/kerfur_core/shutdown.py b/kerfur_core/shutdown.py
+index dcd00f1..42ec797 100644
+--- a/kerfur_core/shutdown.py
++++ b/kerfur_core/shutdown.py
+@@ -114,15 +114,26 @@ async def _notify(core) -> str:
+ 
+ 
+ async def _drain(core, limit: float) -> str:
++    # A memory batch is a model call, and there are none during shutdown.
++    # Cancelling it writes nothing and leaves the cursor, so the same turns
++    # are read again after the next start.
++    batch = getattr(core, "memory_task", None)
++    note = ""
++    if batch is not None and not batch.done():
++        batch.cancel()
++        await asyncio.wait([batch], timeout=1.0)
++        note = ("; memory batch cancelled" if batch.cancelled()
++                else "; memory batch did not stop")
++
+     tasks = [t for t in core.wake_tasks if not t.done()]
+     if not tasks:
+-        return "nothing in progress"
++        return "nothing in progress" + note
+     done, pending = await asyncio.wait(tasks, timeout=limit)
+     for t in pending:
+         t.cancel()
+     if pending:
+         await asyncio.wait(pending, timeout=1.0)
+-    return f"{len(done)} finished, {len(pending)} cancelled"
++    return f"{len(done)} finished, {len(pending)} cancelled" + note
+ 
+ 
+ async def _persist(core) -> str:
+diff --git a/kerfur_core/store.py b/kerfur_core/store.py
+index 98f1923..c41127f 100644
+--- a/kerfur_core/store.py
++++ b/kerfur_core/store.py
+@@ -1,9 +1,12 @@
+ """Memory store: SQLite. Same schema the ROS context_server created, so an
+ existing ~/.kerfur/memory.db opens as is.
+ 
+-Tiers: 1 is always in the prompt (core). 2 is archival, retrieved on demand
+-(not built yet). Memory rows are still inserted by hand; there is no automatic
+-write path for them in this version.
++Tiers: 1 is always in the prompt (core). 2 is archival: it is searched on
++every wake and only what matches comes into the prompt (recall).
++
++Tier-1 rows are inserted by hand. Tier-2 rows are written by the memory
++writer (memory.py) from the conversation, with origin 'auto'; they can also
++be inserted by hand. Nothing automatic ever edits or deletes a memory row.
+ 
+ The `conversation` table is separate: every turn of the conversation is
+ written to it as it happens (see history.py). It is created on first open, so
+@@ -48,14 +51,50 @@ CREATE TABLE IF NOT EXISTS conversation (
+   text        TEXT    NOT NULL
+ );
+ CREATE INDEX IF NOT EXISTS idx_conversation_ts ON conversation(ts);
++
++-- Small key/value state that must live and die with the data it describes.
++--   memory_cursor: id of the last conversation row the memory writer has read
++CREATE TABLE IF NOT EXISTS meta (
++  key         TEXT PRIMARY KEY,
++  value       TEXT NOT NULL
++);
++"""
++
++# Columns added after the first schema. An older memory.db gains them on open.
++#   origin:    'hand' (typed in by a person) or 'auto' (written by the memory writer)
++#   src_first, src_last: the conversation rows an auto memory was drawn from
++MEMORY_COLUMNS = {
++    "origin": "TEXT NOT NULL DEFAULT 'hand'",
++    "src_first": "INTEGER",
++    "src_last": "INTEGER",
++}
++
++# Full-text index over memory.text, kept in step by triggers, so rows typed
++# in with the sqlite3 shell are searchable too.
++FTS_SCHEMA = """
++CREATE VIRTUAL TABLE memory_fts USING fts5(text, content='memory', content_rowid='id');
++CREATE TRIGGER memory_fts_ai AFTER INSERT ON memory BEGIN
++  INSERT INTO memory_fts(rowid, text) VALUES (new.id, new.text);
++END;
++CREATE TRIGGER memory_fts_ad AFTER DELETE ON memory BEGIN
++  INSERT INTO memory_fts(memory_fts, rowid, text) VALUES ('delete', old.id, old.text);
++END;
++CREATE TRIGGER memory_fts_au AFTER UPDATE OF text ON memory BEGIN
++  INSERT INTO memory_fts(memory_fts, rowid, text) VALUES ('delete', old.id, old.text);
++  INSERT INTO memory_fts(rowid, text) VALUES (new.id, new.text);
++END;
++INSERT INTO memory_fts(memory_fts) VALUES ('rebuild');
+ """
+ 
++CURSOR_KEY = "memory_cursor"
++
+ 
+ class MemoryStore:
+     def __init__(self, path: Path):
+         self.path = Path(path)
+         self.db: sqlite3.Connection | None = None
+         self.error = ""
++        self.fts = False   # full-text index available; recall needs it
+         try:
+             self.path.parent.mkdir(parents=True, exist_ok=True)
+             db = sqlite3.connect(str(self.path), check_same_thread=False)
+@@ -63,13 +102,35 @@ class MemoryStore:
+             # FULL: this file is the only copy of her memory between backups.
+             db.execute("PRAGMA synchronous=FULL")
+             db.executescript(SCHEMA)
++            have = {r[1] for r in db.execute("PRAGMA table_info(memory)")}
++            for column, decl in MEMORY_COLUMNS.items():
++                if column not in have:
++                    db.execute(f"ALTER TABLE memory ADD COLUMN {column} {decl}")
+             db.commit()
+             self.db = db
+-            log.info("memory store open: %s", self.path)
++            self.fts = self._ensure_fts(db)
++            log.info("memory store open: %s (full-text search: %s)",
++                     self.path, "yes" if self.fts else "NO")
+         except (sqlite3.Error, OSError) as e:
+             self.error = str(e)
+             log.error("memory store unavailable: %s", e)
+ 
++    @staticmethod
++    def _ensure_fts(db: sqlite3.Connection) -> bool:
++        """Create the full-text index on first open and fill it from the
++        rows already there. False if this SQLite was built without FTS5;
++        everything else still works, she just cannot recall tier-2 rows."""
++        try:
++            exists = db.execute(
++                "SELECT 1 FROM sqlite_master WHERE name = 'memory_fts'").fetchone()
++            if not exists:
++                db.executescript(FTS_SCHEMA)
++                db.commit()
++            return True
++        except sqlite3.Error as e:
++            log.error("full-text index unavailable: %s", e)
++            return False
++
+     @property
+     def ok(self) -> bool:
+         return self.db is not None
+@@ -124,6 +185,125 @@ class MemoryStore:
+             return None
+         return [Turn(*r) for r in reversed(rows)]
+ 
++    # ------------------------------------------------------------------
++    # Memory writer: cursor, batch, commit
++    # ------------------------------------------------------------------
++
++    def cursor(self) -> int:
++        """Id of the last conversation row the memory writer has read."""
++        if self.db is None:
++            return 0
++        try:
++            row = self.db.execute(
++                "SELECT value FROM meta WHERE key = ?", (CURSOR_KEY,)).fetchone()
++            return int(row[0]) if row else 0
++        except (sqlite3.Error, ValueError):
++            return 0
++
++    def unread(self) -> dict:
++        """What is waiting for the memory writer: how many turns, and when
++        the oldest and newest of them were said."""
++        empty = {"turns": 0, "oldest_ts": None, "newest_ts": None}
++        if self.db is None:
++            return empty
++        try:
++            n, oldest, newest = self.db.execute(
++                "SELECT COUNT(*), MIN(ts), MAX(ts) FROM conversation WHERE id > ?",
++                (self.cursor(),)).fetchone()
++        except sqlite3.Error:
++            return empty
++        return {"turns": n, "oldest_ts": oldest, "newest_ts": newest}
++
++    def turns_after(self, after_id: int, limit: int) -> list[tuple[int, Turn]] | None:
++        """Up to `limit` turns with id > after_id, oldest first, with ids."""
++        return self._turn_rows("WHERE id > ? ORDER BY id ASC LIMIT ?", (after_id, limit))
++
++    def turns_before(self, before_id: int, limit: int) -> list[tuple[int, Turn]] | None:
++        """The `limit` turns up to and including before_id, oldest first."""
++        rows = self._turn_rows("WHERE id <= ? ORDER BY id DESC LIMIT ?", (before_id, limit))
++        return None if rows is None else list(reversed(rows))
++
++    def _turn_rows(self, where: str, args: tuple) -> list[tuple[int, Turn]] | None:
++        if self.db is None:
++            return None
++        try:
++            rows = self.db.execute(
++                "SELECT id, ts, speaker, source, kind, text FROM conversation " + where,
++                args).fetchall()
++        except sqlite3.Error as e:
++            log.error("conversation read failed: %s", e)
++            return None
++        return [(r[0], Turn(*r[1:])) for r in rows]
++
++    def commit_memories(self, memories: list[dict], src_first: int, src_last: int) -> int | None:
++        """Write a batch of auto memories and move the cursor to src_last, in
++        one transaction: either both happen or neither. Exact repeats of a
++        text already stored are skipped. Returns how many rows were added,
++        or None if nothing was written (the cursor has not moved)."""
++        if self.db is None:
++            return None
++        now = int(time.time())
++        added = 0
++        try:
++            with self.db:   # one transaction
++                for m in memories:
++                    dup = self.db.execute(
++                        "SELECT 1 FROM memory WHERE text = ? COLLATE NOCASE",
++                        (m["text"],)).fetchone()
++                    if dup:
++                        continue
++                    self.db.execute(
++                        "INSERT INTO memory (ts, kind, subject, text, salience, tier, "
++                        "last_seen, origin, src_first, src_last) "
++                        "VALUES (?, ?, NULL, ?, ?, ?, ?, 'auto', ?, ?)",
++                        (now, m["kind"], m["text"], m["salience"], TIER_ARCHIVAL, now,
++                         src_first, src_last))
++                    added += 1
++                self.db.execute(
++                    "INSERT INTO meta (key, value) VALUES (?, ?) "
++                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
++                    (CURSOR_KEY, str(src_last)))
++        except sqlite3.Error as e:
++            log.error("memory commit failed, cursor not moved: %s", e)
++            return None
++        return added
++
++    # ------------------------------------------------------------------
++    # Recall: full-text search over tier 2
++    # ------------------------------------------------------------------
++
++    def search(self, match: str, limit: int) -> list[dict] | None:
++        """Tier-2 rows matching an FTS5 query, best first. None if the
++        search could not run. Each row: id, text, salience, ts, rank
++        (bm25: more negative is a better match)."""
++        if self.db is None or not self.fts:
++            return None
++        if not match or limit <= 0:
++            return []
++        try:
++            rows = self.db.execute(
++                "SELECT m.id, m.text, m.salience, m.ts, bm25(memory_fts) AS rank "
++                "FROM memory_fts JOIN memory m ON m.id = memory_fts.rowid "
++                "WHERE memory_fts MATCH ? AND m.tier = ? ORDER BY rank LIMIT ?",
++                (match, TIER_ARCHIVAL, limit)).fetchall()
++        except sqlite3.Error as e:
++            log.error("memory search failed: %s", e)
++            return None
++        return [{"id": r[0], "text": r[1], "salience": r[2], "ts": r[3], "rank": r[4]}
++                for r in rows]
++
++    def touch(self, ids: list[int]) -> None:
++        """Mark rows as just recalled (last_seen = now)."""
++        if self.db is None or not ids:
++            return
++        try:
++            marks = ",".join("?" * len(ids))
++            self.db.execute(f"UPDATE memory SET last_seen = ? WHERE id IN ({marks})",
++                            (int(time.time()), *ids))
++            self.db.commit()
++        except sqlite3.Error as e:
++            log.error("recall touch failed: %s", e)
++
+     def conversation_counts(self) -> dict:
+         if self.db is None:
+             return {"turns": 0, "last_ts": None}
+@@ -135,16 +315,19 @@ class MemoryStore:
+         return {"turns": turns, "last_ts": last}
+ 
+     def counts(self) -> dict:
++        empty = {"total": 0, "core": 0, "auto": 0}
+         if self.db is None:
+-            return {"total": 0, "core": 0}
++            return empty
+         try:
+             total = self.db.execute("SELECT COUNT(*) FROM memory").fetchone()[0]
+             core = self.db.execute(
+                 "SELECT COUNT(*) FROM memory WHERE tier = ?", (TIER_CORE,)
+             ).fetchone()[0]
++            auto = self.db.execute(
++                "SELECT COUNT(*) FROM memory WHERE origin = 'auto'").fetchone()[0]
+         except sqlite3.Error:
+-            return {"total": 0, "core": 0}
+-        return {"total": total, "core": core}
++            return empty
++        return {"total": total, "core": core, "auto": auto}
+ 
+     def quick_check(self) -> str:
+         """SQLite's own integrity check. "ok" when the file is sound."""
+diff --git a/pyproject.toml b/pyproject.toml
+index a6f7fba..0b78b5e 100644
+--- a/pyproject.toml
++++ b/pyproject.toml
+@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
+ 
+ [project]
+ name = "kerfur-core"
+-version = "0.3.0"
++version = "0.4.0"
+ description = "Kerfur's mind as a standalone service: affect, memory, context and consciousness. No ROS."
+ readme = "README.md"
+ requires-python = ">=3.11"
+@@ -21,6 +21,7 @@ dev = ["pytest>=8", "httpx>=0.27"]
+ kerfur-core = "kerfur_core.server:main"
+ kerfurshutdown = "kerfur_core.cli:main"
+ kerfur-backup = "kerfur_core.backup:main"
++kerfurmemory = "kerfur_core.memory_cli:main"
+ 
+ [tool.setuptools]
+ packages = ["kerfur_core"]
+diff --git a/tests/test_history.py b/tests/test_history.py
+index 67c5db2..58867b0 100644
+--- a/tests/test_history.py
++++ b/tests/test_history.py
+@@ -146,7 +146,7 @@ def test_history_sits_in_the_suffix_between_state_and_trigger(home):
+     s = out.volatile_suffix
+     assert s.index("Current state:") < s.index(HEADER) < s.index("Kerfur: Kerfur.") \
+         < s.index("What woke you:")
+-    assert len(out.slot_hashes) == 5 and out.slot_tokens[4] > 0
++    assert len(out.slot_hashes) == 6 and out.slot_tokens[4] > 0
+     assert out.degraded is False
+     assert ctx.last_history_turns == 2
+ 
+diff --git a/tests/test_memory.py b/tests/test_memory.py
+new file mode 100644
+index 0000000..543eb8a
+--- /dev/null
++++ b/tests/test_memory.py
+@@ -0,0 +1,523 @@
++import asyncio
++import sqlite3
++import time
++
++import pytest
++from fastapi.testclient import TestClient
++
++from kerfur_core import memory_cli
++from kerfur_core.affect import AffectEngine
++from kerfur_core.context import RECALL_HEADER, ContextAssembler, fts_query
++from kerfur_core.history import HEADER
++from kerfur_core.memory import MemoryWriter, build_prompt, clean
++from kerfur_core.server import create_app
++from kerfur_core.store import MemoryStore
++
++from conftest import FakeGateway, insert_memory
++from test_server import until
++from test_shutdown import wait_done
++
++
++class ExtractGateway:
++    """Stands in for the extraction model."""
++
++    def __init__(self, memories=None, error=None, delay=0.0, raw=None):
++        self.memories = memories if memories is not None else [
++            {"text": "Rain's favourite filament is PETG.", "kind": "preference",
++             "salience": 0.7}]
++        self.error, self.delay, self.raw = error, delay, raw
++        self.seen = []
++
++    def call(self, system_text, user_text):
++        self.seen.append((system_text, user_text))
++        if self.delay:
++            time.sleep(self.delay)
++        if self.error:
++            raise self.error
++        return self.raw if self.raw is not None else {"memories": list(self.memories)}
++
++    def status(self):
++        return {"fake": True}
++
++
++def say(store, text, ago=1000.0, speaker="other"):
++    store.add_turn(speaker, text, source="head" if speaker == "other" else "",
++                   kind="address" if speaker == "other" else "lucid", ts=time.time() - ago)
++
++
++def talk(store, n, ago=1000.0):
++    for i in range(n):
++        say(store, f"line {i}", ago=ago - i * 0.001, speaker="other" if i % 2 == 0 else "kerfur")
++
++
++def run(coro):
++    return asyncio.run(coro)
++
++
++@pytest.fixture
++def store(tmp_path):
++    return MemoryStore(tmp_path / "memory.db")
++
++
++def tier2(store):
++    return store.db.execute(
++        "SELECT text, kind, salience, tier, origin, src_first, src_last FROM memory "
++        "WHERE tier = 2 ORDER BY id").fetchall()
++
++
++# ----------------------------------------------------------------------
++# Reply cleaning and prompt
++# ----------------------------------------------------------------------
++
++def test_clean_keeps_valid_items_and_repairs_or_drops_the_rest():
++    out = clean({"memories": [
++        {"text": "  Rain   works nights. ", "kind": "FACT", "salience": 0.8},
++        {"text": "Rain works nights."},                        # repeat
++        {"text": "", "kind": "fact"},                          # empty
++        "not a dict",
++        {"text": "Odd kind", "kind": "gossip", "salience": "high"},
++        {"text": "Over the top", "salience": 7},
++        {"text": "x" * 400, "salience": float("nan")},
++    ]}, limit=10)
++    assert out == [
++        {"text": "Rain works nights.", "kind": "fact", "salience": 0.8},
++        {"text": "Odd kind", "kind": "fact", "salience": 0.5},
++        {"text": "Over the top", "kind": "fact", "salience": 1.0},
++        {"text": "x" * 300, "kind": "fact", "salience": 0.5},
++    ]
++
++
++def test_clean_caps_the_count_and_tells_empty_from_broken():
++    many = {"memories": [{"text": f"fact {i}"} for i in range(20)]}
++    assert len(clean(many, limit=8)) == 8
++    assert clean({"memories": []}, 8) == []                    # nothing worth keeping
++    assert clean({"utterance": "mrrp"}, 8) is None             # not an extraction reply
++    assert clean("nonsense", 8) is None
++
++
++def test_prompt_has_known_context_and_batch_sections_in_that_order(store):
++    talk(store, 4)
++    rows = store.turns_after(0, 10)
++    text = build_prompt(rows[:2], rows[2:], ["Rain built her"])
++    assert text.index("Already remembered:\n- Rain built her") \
++        < text.index("Earlier, for context only") \
++        < text.index("[address via head] line 0") \
++        < text.index("Conversation to process:\n[address via head] line 2")
++    assert "Already remembered" not in build_prompt([], rows, [])
++
++
++def test_query_is_distinctive_words_quoted_so_input_cannot_be_syntax():
++    assert fts_query("What is my name?") == '"name"'
++    assert fts_query("the and of it") == ""
++    assert fts_query('Rain\'s printer "PETG" OR NOT x* NEAR(') == \
++        '"rain" OR "printer" OR "petg" OR "near"'
++    assert len(fts_query(" ".join(f"word{i}" for i in range(40))).split(" OR ")) == 12
++
++
++# ----------------------------------------------------------------------
++# Store: migration, index, cursor
++# ----------------------------------------------------------------------
++
++def test_an_old_database_gains_columns_and_its_rows_become_searchable(tmp_path):
++    path = tmp_path / "memory.db"
++    db = sqlite3.connect(str(path))
++    db.execute("CREATE TABLE memory (id INTEGER PRIMARY KEY, ts INTEGER NOT NULL, "
++               "kind TEXT NOT NULL, subject TEXT, text TEXT NOT NULL, salience REAL NOT NULL, "
++               "tier INTEGER NOT NULL, last_seen INTEGER NOT NULL)")
++    db.execute("INSERT INTO memory VALUES (1, 1, 'fact', NULL, 'Rain built her', 0.9, 1, 1)")
++    db.execute("INSERT INTO memory VALUES (2, 1, 'fact', NULL, 'The workshop is in the basement', 0.5, 2, 1)")
++    db.commit()
++    db.close()
++
++    store = MemoryStore(path)
++    assert store.fts is True
++    assert store.core_rows() == ["Rain built her"]
++    assert store.counts() == {"total": 2, "core": 1, "auto": 0}     # old rows are 'hand'
++    assert [r["text"] for r in store.search('"workshop"', 5)] == ["The workshop is in the basement"]
++    assert store.search('"rain"', 5) == []                           # tier 1 is not recalled
++    store.close()
++    assert MemoryStore(path).search('"basement"', 5)[0]["id"] == 2   # reopening is harmless
++
++
++def test_rows_typed_in_by_hand_are_indexed_and_deleted_rows_leave_the_index(store, tmp_path):
++    other = sqlite3.connect(str(tmp_path / "memory.db"))
++    other.execute("INSERT INTO memory (ts, kind, text, salience, tier, last_seen) "
++                  "VALUES (1, 'fact', 'Mochi is the neighbour''s dog', 0.5, 2, 1)")
++    other.commit()
++    assert len(store.search('"mochi"', 5)) == 1
++    other.execute("DELETE FROM memory WHERE text LIKE 'Mochi%'")
++    other.commit()
++    other.close()
++    assert store.search('"mochi"', 5) == []
++
++
++def test_commit_writes_rows_and_moves_the_cursor_together(store):
++    talk(store, 4)
++    added = store.commit_memories(
++        [{"text": "Rain works nights.", "kind": "fact", "salience": 0.6},
++         {"text": "rain works nights.", "kind": "fact", "salience": 0.6}], 1, 4)
++    assert added == 1                                   # exact repeat skipped
++    assert store.cursor() == 4
++    assert tier2(store) == [("Rain works nights.", "fact", 0.6, 2, "auto", 1, 4)]
++    assert store.unread()["turns"] == 0
++
++
++def test_a_failed_commit_writes_nothing_and_leaves_the_cursor(store):
++    talk(store, 4)
++    added = store.commit_memories(
++        [{"text": "good row", "kind": "fact", "salience": 0.5},
++         {"text": None, "kind": "fact", "salience": 0.5}], 1, 4)   # violates NOT NULL
++    assert added is None
++    assert store.cursor() == 0 and tier2(store) == []
++
++
++# ----------------------------------------------------------------------
++# When a batch is due
++# ----------------------------------------------------------------------
++
++def writer(store, gw=None, **kw):
++    kw.setdefault("min_turns", 6)
++    kw.setdefault("quiet_sec", 300.0)
++    kw.setdefault("max_wait_sec", 3600.0)
++    return MemoryWriter(store, gw or ExtractGateway(), **kw)
++
++
++def test_not_due_with_nothing_unread(store):
++    assert writer(store).due() == ""
++
++
++def test_not_due_while_the_conversation_is_still_going(store):
++    talk(store, 10, ago=60)                            # last line a minute ago
++    assert writer(store).due() == ""
++
++
++def test_due_once_quiet_with_enough_new_turns(store):
++    talk(store, 6, ago=400)
++    assert writer(store).due() == "enough"
++
++
++def test_too_few_turns_wait_until_they_are_old_enough(store):
++    talk(store, 2, ago=400)                            # quiet, but only two turns
++    assert writer(store).due() == ""
++    store2 = store
++    assert writer(store2, max_wait_sec=300.0).due() == "waiting"
++    assert writer(store2, max_wait_sec=0).due() == ""  # rule switched off
++
++
++def test_switched_off_without_a_gateway_or_with_min_turns_zero(store):
++    talk(store, 10, ago=400)
++    assert MemoryWriter(store, None).due() == ""
++    assert writer(store, min_turns=0).due() == ""
++    assert run(MemoryWriter(store, None).run())["ok"] is False
++
++
++# ----------------------------------------------------------------------
++# Running a batch
++# ----------------------------------------------------------------------
++
++def test_a_batch_writes_tier_two_auto_rows_and_moves_the_cursor(store):
++    insert_memory(store.path, "Rain built her", tier=1)
++    talk(store, 6, ago=400)
++    gw = ExtractGateway()
++    w = writer(store, gw)
++    report = run(w.run("enough"))
++    assert report["ok"] and report["added"] == 1 and report["turns"] == 6
++    assert report["detail"] == "read 6 turn(s) (rows 1-6), kept 1 memory"
++    assert tier2(store) == [("Rain's favourite filament is PETG.", "preference", 0.7,
++                             2, "auto", 1, 6)]
++    assert store.cursor() == 6 and w.due() == ""
++    system, user = gw.seen[0]
++    assert "long-term memory of Kerfur" in system and '"memories"' in system
++    assert "Already remembered:\n- Rain built her" in user
++    assert "Conversation to process:\n[address via head] line 0\nKerfur: line 1" in user
++    assert store.core_rows() == ["Rain built her"]     # tier 1 untouched
++
++
++def test_the_next_batch_gets_earlier_turns_as_context_and_known_memories(store):
++    talk(store, 6, ago=900)
++    w = writer(store, ExtractGateway())
++    run(w.run())
++    say(store, "my PETG filament arrived", ago=500)
++    say(store, "nice.", ago=499, speaker="kerfur")
++    gw2 = ExtractGateway(memories=[])
++    run(writer(store, gw2).run())
++    user = gw2.seen[0][1]
++    assert "Earlier, for context only (already processed):" in user
++    assert "line 5" in user.split("Conversation to process:")[0]
++    assert "- Rain's favourite filament is PETG." in user      # found by search, not repeated
++    assert user.split("Conversation to process:\n")[1].startswith(
++        "[address via head] my PETG filament arrived")
++
++
++def test_nothing_worth_keeping_still_moves_the_cursor(store):
++    talk(store, 6, ago=400)
++    w = writer(store, ExtractGateway(memories=[]))
++    report = run(w.run())
++    assert report["ok"] and report["added"] == 0
++    assert store.cursor() == 6 and tier2(store) == []
++
++
++@pytest.mark.parametrize("gw, why", [
++    (ExtractGateway(error=TimeoutError("timed out")), "model call failed (TimeoutError: timed out)"),
++    (ExtractGateway(raw={"utterance": "mrrp."}), 'model reply had no "memories" list'),
++])
++def test_a_failed_batch_writes_nothing_keeps_the_turns_and_backs_off(store, gw, why):
++    talk(store, 6, ago=400)
++    w = writer(store, gw, retry_sec=300.0)
++    report = run(w.run())
++    assert report["ok"] is False and why in report["detail"]
++    assert "6 turn(s) kept for a retry" in report["detail"]
++    assert store.cursor() == 0 and tier2(store) == []
++    assert w.due() == ""                               # backing off
++    assert w.due(now=time.time() + 301) == "enough"    # then tries the same turns again
++    assert w.status()["failures"] == 1
++
++
++def test_a_long_backlog_is_read_in_several_batches(store):
++    talk(store, 25, ago=400)
++    gw = ExtractGateway(memories=[])
++    w = writer(store, gw, max_batch_turns=10)
++    assert run(w.run())["turns"] == 10 and store.cursor() == 10
++    assert w.due() == "enough"
++    assert run(w.run())["turns"] == 10
++    assert run(w.run())["turns"] == 5 and w.due() == ""
++
++
++def test_existing_memories_are_never_edited_or_deleted(store):
++    insert_memory(store.path, "Rain built her", tier=1)
++    insert_memory(store.path, "The workshop is in the basement", tier=2)
++    before = store.db.execute("SELECT id, text, salience, tier FROM memory ORDER BY id").fetchall()
++    talk(store, 6, ago=400)
++    run(writer(store, ExtractGateway(memories=[
++        {"text": "The workshop is in the attic now.", "kind": "fact", "salience": 0.9}])).run())
++    after = store.db.execute("SELECT id, text, salience, tier FROM memory ORDER BY id").fetchall()
++    assert after[:2] == before and len(after) == 3
++
++
++# ----------------------------------------------------------------------
++# Recall
++# ----------------------------------------------------------------------
++
++def make_ctx(home, **kw):
++    store = MemoryStore(home / "memory.db")
++    return ContextAssembler(home / "persona", store, AffectEngine(), **kw), store
++
++
++def test_a_matching_memory_is_recalled_into_the_suffix(home):
++    ctx, store = make_ctx(home)
++    insert_memory(store.path, "Rain's favourite filament is PETG.", tier=2)
++    insert_memory(store.path, "The neighbour's dog is called Mochi.", tier=2)
++    store.add_turn("other", "hello", source="head", kind="address")
++    out = ctx.assemble("What woke you: [address] which filament should I order?",
++                       recall_query="which filament should I order?")
++    s = out.volatile_suffix
++    assert RECALL_HEADER + "\n- Rain's favourite filament is PETG." in s
++    assert "Mochi" not in s                            # did not match
++    assert RECALL_HEADER not in out.cacheable_prefix
++    assert s.index("Current state:") < s.index(RECALL_HEADER) < s.index(HEADER) \
++        < s.index("What woke you:")
++    assert len(out.slot_hashes) == 6 and out.slot_tokens[5] > 0 and not out.degraded
++    assert ctx.last_recall == [1]
++
++
++def test_nothing_matching_means_no_block(home):
++    ctx, store = make_ctx(home)
++    insert_memory(store.path, "Rain's favourite filament is PETG.", tier=2)
++    out = ctx.assemble("x", recall_query="how was your day")
++    assert RECALL_HEADER not in out.volatile_suffix and ctx.last_recall == []
++    assert RECALL_HEADER not in ctx.assemble("x").volatile_suffix       # no query at all
++
++
++def test_core_memory_is_not_repeated_in_recall(home):
++    ctx, store = make_ctx(home)
++    insert_memory(store.path, "Rain built her in the workshop", tier=1)
++    ctx.reload_core()
++    out = ctx.assemble("x", recall_query="who built the workshop")
++    assert "- Rain built her in the workshop" in out.cacheable_prefix
++    assert RECALL_HEADER not in out.volatile_suffix
++
++
++def test_between_equal_matches_the_more_salient_comes_first_and_the_cap_holds(home):
++    ctx, store = make_ctx(home, recall_max_items=2)
++    insert_memory(store.path, "printer nozzle is brass", salience=0.1, tier=2)
++    insert_memory(store.path, "printer bed is glass", salience=0.9, tier=2)
++    insert_memory(store.path, "printer fan is loud", salience=0.5, tier=2)
++    out = ctx.assemble("x", recall_query="printer")
++    block = out.volatile_suffix.split(RECALL_HEADER + "\n")[1].split("\n\n")[0]
++    assert block.splitlines() == ["- printer bed is glass", "- printer fan is loud"]
++
++
++def test_recall_respects_its_token_budget_by_whole_rows(home):
++    ctx, store = make_ctx(home, recall_max_tokens=14)
++    insert_memory(store.path, "filament " + "word " * 30, salience=0.9, tier=2)   # too long
++    insert_memory(store.path, "filament is PETG", salience=0.2, tier=2)
++    s = ctx.assemble("x", recall_query="filament").volatile_suffix
++    assert "- filament is PETG" in s and "word word" not in s
++
++
++def test_recall_can_be_switched_off_and_marks_what_it_used(home):
++    ctx, store = make_ctx(home)
++    insert_memory(store.path, "filament is PETG", tier=2)
++    store.db.execute("UPDATE memory SET last_seen = 5")
++    store.db.commit()
++    ctx.assemble("x", recall_query="filament")
++    assert store.db.execute("SELECT last_seen FROM memory").fetchone()[0] > 5
++    off, _ = make_ctx(home, recall_max_items=0)
++    assert RECALL_HEADER not in off.assemble("x", recall_query="filament").volatile_suffix
++
++
++def test_a_search_that_cannot_run_degrades_but_still_builds_the_prompt(home, monkeypatch):
++    ctx, store = make_ctx(home)
++    monkeypatch.setattr(store, "search", lambda match, limit: None)
++    out = ctx.assemble("What woke you: [address] filament?", recall_query="filament?")
++    assert out.degraded is True and "What woke you:" in out.volatile_suffix
++
++
++# ----------------------------------------------------------------------
++# End to end
++# ----------------------------------------------------------------------
++
++@pytest.fixture
++def mcfg(cfg):
++    cfg.shutdown_local_only = False
++    cfg.memory_check_sec = 0.05
++    return cfg
++
++
++def chat(ws, text):
++    ws.send_json({"type": "address", "text": text})
++    return until(ws, "say")
++
++
++def test_said_once_remembered_later_after_it_left_the_history(mcfg):
++    mcfg.history_max_turns = 2                          # short-term memory is tiny
++    gw, mgw = FakeGateway(), ExtractGateway()
++    with TestClient(create_app(mcfg, gateway=gw, memory_gateway=mgw)) as client:
++        with client.websocket_connect("/ws") as ws:
++            ws.send_json({"type": "hello", "id": "head", "kind": "robot"})
++            chat(ws, "please remember my favourite filament is PETG")
++            chat(ws, "what a day")
++            chat(ws, "the weather is grim")
++            report = client.post("/memory/run").json()
++            chat(ws, "which filament should I order?")
++            status = client.get("/status").json()
++    assert report == {"ok": True, "added": 1, "turns": 6,
++                      "detail": "read 6 turn(s) (rows 1-6), kept 1 memory"}
++    assert "please remember my favourite filament is PETG" in mgw.seen[0][1]
++    last_prompt = gw.seen[-1][1]
++    assert "please remember" not in last_prompt         # scrolled out of history
++    assert RECALL_HEADER + "\n- Rain's favourite filament is PETG." in last_prompt
++    assert status["memory"]["auto"] == 1 and status["memory"]["search"] is True
++    assert status["memory_writer"]["cursor"] == 6
++    assert status["recall"]["in_last_prompt"] == [1]
++
++
++def test_the_heartbeat_runs_a_batch_on_its_own_once_it_is_quiet(mcfg):
++    mcfg.memory_min_turns = 2
++    mcfg.memory_quiet_sec = 0.2
++    mgw = ExtractGateway()
++    with TestClient(create_app(mcfg, gateway=FakeGateway(), memory_gateway=mgw)) as client:
++        with client.websocket_connect("/ws") as ws:
++            chat(ws, "my favourite filament is PETG")
++        assert client.get("/status").json()["memory_writer"]["runs"] == 0   # not quiet yet
++        end = time.time() + 3
++        while time.time() < end and client.get("/status").json()["memory"]["auto"] == 0:
++            time.sleep(0.05)
++        status = client.get("/status").json()
++    assert status["memory"]["auto"] == 1
++    assert status["memory_writer"]["runs"] == 1 and len(mgw.seen) == 1     # once, not every tick
++    assert "kept 1 memory" in status["memory_writer"]["last_result"]
++
++
++def test_no_batch_with_too_little_new_material(mcfg):
++    mcfg.memory_min_turns = 6
++    mcfg.memory_quiet_sec = 0.05
++    mgw = ExtractGateway()
++    with TestClient(create_app(mcfg, gateway=FakeGateway(), memory_gateway=mgw)) as client:
++        with client.websocket_connect("/ws") as ws:
++            chat(ws, "hi")                              # two turns, minimum is six
++        time.sleep(0.5)
++        status = client.get("/status").json()["memory_writer"]
++    assert mgw.seen == [] and status["unread_turns"] == 2 and status["due"] == ""
++
++
++def test_the_writer_is_off_when_only_a_reply_gateway_is_injected(cfg):
++    with TestClient(create_app(cfg, gateway=FakeGateway())) as client:
++        assert client.get("/status").json()["memory_writer"]["enabled"] is False
++
++
++def test_run_endpoint_is_local_only_by_default(cfg):
++    with TestClient(create_app(cfg, gateway=FakeGateway(),
++                               memory_gateway=ExtractGateway())) as client:
++        assert client.post("/memory/run").status_code == 403
++
++
++def test_shutdown_cancels_a_running_batch_and_the_turns_are_kept(mcfg):
++    mcfg.shutdown_inflight_sec = 0.3
++    mgw = ExtractGateway(delay=1.5)
++    app = create_app(mcfg, gateway=FakeGateway(), memory_gateway=mgw)
++    with TestClient(app) as client:
++        with client.websocket_connect("/ws") as ws:
++            chat(ws, "my favourite filament is PETG")
++        core = app.state.core
++        core.loop.call_soon_threadsafe(core.start_memory_batch, True)
++        time.sleep(0.2)                                 # the model call is in flight
++        assert client.get("/status").json()["memory_writer"]["running"] is True
++        client.post("/shutdown", json={"mode": "service"})
++        report = wait_done(client)
++    drain = next(s for s in report["steps"] if s["name"] == "drain")
++    assert drain["ok"] and "memory batch cancelled" in drain["detail"]
++    assert app.state.core.memory_task.cancelled()
++    db = sqlite3.connect(str(mcfg.memory_db_path))
++    assert db.execute("SELECT COUNT(*) FROM memory").fetchone()[0] == 0
++    assert db.execute("SELECT COUNT(*) FROM meta").fetchone()[0] == 0      # cursor never moved
++    assert db.execute("SELECT COUNT(*) FROM conversation").fetchone()[0] == 2
++    db.close()
++
++
++def test_no_batch_starts_while_she_is_shutting_down(mcfg):
++    app = create_app(mcfg, gateway=FakeGateway(), memory_gateway=ExtractGateway())
++    with TestClient(app) as client:
++        app.state.core.wake_state = "shutting_down"
++        assert client.post("/memory/run").json()["ok"] is False
++
++
++# ----------------------------------------------------------------------
++# kerfurmemory
++# ----------------------------------------------------------------------
++
++@pytest.fixture
++def cli_home(home, monkeypatch):
++    monkeypatch.setenv("KERFUR_HOME", str(home))
++    store = MemoryStore(home / "memory.db")
++    insert_memory(store.path, "Rain built her", tier=1)
++    talk(store, 6, ago=400)
++    run(MemoryWriter(store, ExtractGateway()).run())
++    store.close()
++    return home
++
++
++def test_list_shows_automatic_memories_and_all_shows_the_rest(cli_home, capsys):
++    assert memory_cli.main([]) == 0
++    out = capsys.readouterr().out
++    assert "Rain's favourite filament is PETG." in out and "auto" in out
++    assert "Rain built her" not in out
++    assert memory_cli.main(["list", "--all"]) == 0
++    out = capsys.readouterr().out
++    assert "Rain built her" in out and "core" in out
++
++
++def test_forget_deletes_the_row_and_it_is_no_longer_found(cli_home, capsys):
++    assert memory_cli.main(["forget", "2", "99"]) == 1   # 99 does not exist
++    captured = capsys.readouterr()
++    assert "2: forgotten: Rain's favourite filament is PETG." in captured.out
++    assert "99: no such memory" in captured.err
++    store = MemoryStore(cli_home / "memory.db")
++    assert store.search('"filament"', 5) == []
++    assert store.core_rows() == ["Rain built her"]
++
++
++def test_run_reports_an_unreachable_core(cli_home, capsys):
++    (cli_home / "core.toml").write_text("port = 9\n")
++    assert memory_cli.main(["run"]) == 1
++    assert "core not reachable" in capsys.readouterr().err
+diff --git a/tests/test_server.py b/tests/test_server.py
+index 567d3ea..53a993b 100644
+--- a/tests/test_server.py
++++ b/tests/test_server.py
+@@ -152,7 +152,8 @@ def test_core_memory_row_reaches_the_prompt_after_reload(cfg):
+         status = client.get("/status").json()
+     assert "- Rain built her" in gw.seen[0][0]
+     assert status["memory"] == {"ok": True, "path": str(cfg.memory_db_path),
+-                                "error": "", "total": 1, "core": 1}
++                                "error": "", "total": 1, "core": 1, "auto": 0,
++                                "search": True}
+ 
+ 
+ def test_status_shape_and_talk_page(cfg):
+-- 
+2.43.0
+
